@@ -1847,6 +1847,7 @@ static DECLARE_COMPLETION(talih_pass2_apexd_done);
 static DECLARE_COMPLETION(talih_pass2_apexd_parked);
 static unsigned int talih_pass2_apexd_phase;
 static int talih_pass2_apexd_result;
+static atomic_t talih_pass2_apexd_reported = ATOMIC_INIT(0);
 static struct callback_head talih_pass2_apexd_work;
 static unsigned long talih_pass2_apexd_sp;
 static unsigned long talih_pass2_apexd_probe;
@@ -2428,10 +2429,17 @@ static struct talih_pass2_probe talih_pass2_ueventd_probes[] = {
 #define TALIH_APEXD_AVB_RET	0x5c5dcUL
 #define TALIH_APEXD_DM_BRANCH	0x5c9e4UL
 
-static void __noreturn talih_pass2_park_apexd(int status)
+static void talih_pass2_finish_apexd(int status)
 {
+	if (atomic_cmpxchg(&talih_pass2_apexd_reported, 0, 1))
+		return;
 	talih_pass2_apexd_result = status;
 	complete(&talih_pass2_apexd_done);
+}
+
+static void __noreturn talih_pass2_park_apexd(int status)
+{
+	talih_pass2_finish_apexd(status);
 	/* 保持子进程存活，不触发服务的 reboot_on_failure。 */
 	for (;;)
 		wait_for_completion(&talih_pass2_apexd_parked);
@@ -2610,6 +2618,12 @@ static void talih_pass2_apexd_boundary(struct callback_head *work)
 	unsigned long sp = talih_pass2_apexd_sp;
 	u32 tag;
 
+	if ((current->flags & PF_EXITING) || !current->mm) {
+		pr_emerg("TALIH_PASS2_DIAG: apexd task exited before boundary work\n");
+		talih_pass2_finish_apexd(-ECANCELED);
+		return;
+	}
+
 	switch (talih_pass2_apexd_probe) {
 	case TALIH_APEXD_SCAN_RET:
 		if (!talih_pass2_read_user(sp + 0x80, &tag, sizeof(tag)))
@@ -2718,6 +2732,8 @@ static bool talih_pass2_apexd_filter(struct uprobe_consumer *self,
 static void talih_pass2_park_extra_worker(struct callback_head *work)
 {
 	kfree(work);
+	if (current->flags & PF_EXITING)
+		return;
 	for (;;)
 		wait_for_completion(&talih_pass2_apexd_parked);
 }
@@ -2730,7 +2746,8 @@ static int talih_pass2_apex_worker_hit(struct talih_pass2_probe *probe,
 	if (!talih_pass2_apexd_scope())
 		return -EPERM;
 	if (probe->offset == TALIH_APEXD_MOUNT_IMPL) {
-		if (!cmpxchg(&talih_pass2_apex_worker, NULL, current)) {
+		if (READ_ONCE(talih_pass2_apexd_phase) == 8 &&
+		    !cmpxchg(&talih_pass2_apex_worker, NULL, current)) {
 			get_task_struct(current);
 			pr_info("TALIH_PASS2_DIAG: apexd first mount worker reached\n");
 			return 0;
@@ -2769,7 +2786,9 @@ static int talih_pass2_apexd_hit(struct uprobe_consumer *self,
 	probe = container_of(self, struct talih_pass2_probe, consumer);
 	if (instruction_pointer(regs) != probe->pc)
 		goto reject;
-	if (READ_ONCE(talih_pass2_apexd_phase) == 8) {
+	if (READ_ONCE(talih_pass2_apexd_phase) == 8 ||
+	    (READ_ONCE(talih_pass2_apexd_phase) == 9 &&
+	     probe->offset == TALIH_APEXD_MOUNT_IMPL)) {
 		if (!talih_pass2_apex_worker_hit(probe, regs))
 			return 0;
 		goto reject;
@@ -3083,11 +3102,8 @@ int talih_pass2_apex_loop_get(int index, dev_t dev)
 {
 	if (!talih_pass2_apex_worker_active() || index < 0 || !dev ||
 	    index >= ARRAY_SIZE(talih_pass2_loop_nodes) || talih_pass2_apex_bound ||
-	    talih_pass2_loop_nodes[index] != dev) {
-		pr_info("TALIH_PASS2_DIAG: apexd GET_FREE outside coldboot nodes index=%d\n",
-			index);
+	    talih_pass2_loop_nodes[index] != dev)
 		return -ENODEV;
-	}
 	talih_pass2_apex_dev = dev;
 	pr_info("TALIH_PASS2_DIAG: apexd GET_FREE index=%d dev=%u:%u\n",
 		index, MAJOR(dev), MINOR(dev));

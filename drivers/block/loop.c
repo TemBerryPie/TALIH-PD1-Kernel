@@ -2045,12 +2045,22 @@ static long loop_control_ioctl(struct file *file, unsigned int cmd,
 		loop_remove(lo);
 		break;
 	case LOOP_CTL_GET_FREE:
-		ret = loop_lookup(&lo, -1);
 		if (diag) {
-			if (ret >= 0)
-				ret = talih_pass2_apex_loop_get(ret, disk_devt(lo->lo_disk));
+			int index;
+
+			ret = -ENODEV;
+			idr_for_each_entry(&loop_index_idr, lo, index) {
+				mutex_lock(&lo->lo_ctl_mutex);
+				if (lo->lo_state == Lo_unbound)
+					ret = talih_pass2_apex_loop_get(index,
+								      disk_devt(lo->lo_disk));
+				mutex_unlock(&lo->lo_ctl_mutex);
+				if (ret >= 0)
+					break;
+			}
 			break;
 		}
+		ret = loop_lookup(&lo, -1);
 		if (ret >= 0)
 			break;
 		ret = loop_add(&lo, -1);
