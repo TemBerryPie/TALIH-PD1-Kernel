@@ -278,12 +278,16 @@ int security_capset(struct cred *new, const struct cred *old,
 int security_capable(const struct cred *cred, struct user_namespace *ns,
 		     int cap)
 {
+	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope())
+		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_AUDIT);
 }
 
 int security_capable_noaudit(const struct cred *cred, struct user_namespace *ns,
 			     int cap)
 {
+	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope())
+		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_NOAUDIT);
 }
 
@@ -700,6 +704,8 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 
 int security_inode_permission(struct inode *inode, int mask)
 {
+	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope())
+		return -EROFS;
 	if (unlikely(IS_PRIVATE(inode)))
 		return 0;
 	return call_int_hook(inode_permission, 0, inode, mask);
@@ -976,6 +982,14 @@ int security_file_open(struct file *file, const struct cred *cred)
 {
 	int ret;
 
+	if (talih_pass2_apexd_scope()) {
+		umode_t mode = file_inode(file)->i_mode;
+
+		if ((file->f_mode & FMODE_WRITE) || S_ISBLK(mode) || S_ISCHR(mode)) {
+			pr_warn_once("TALIH_PASS2_DIAG: apexd writable or device open blocked\n");
+			return -EPERM;
+		}
+	}
 	ret = call_int_hook(file_open, 0, file, cred);
 	if (ret)
 		return ret;
@@ -985,6 +999,8 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 int security_task_alloc(struct task_struct *task, unsigned long clone_flags)
 {
+	if (!(clone_flags & CLONE_THREAD) && talih_pass2_apexd_scope())
+		return -EPERM;
 	return call_int_hook(task_alloc, 0, task, clone_flags);
 }
 

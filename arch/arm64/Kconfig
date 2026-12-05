@@ -1348,8 +1348,8 @@ config TALIH_PASS2_SECOND_STAGE_DIAG
 	  仅在正常 PID 1 已成功加载预期策略时放行一次 second_stage。
 	  按序核对启动内建命令、主 early-init 前缀和一次 ueventd 启动。
 	  记录 ueventd 冷启动及完成属性发布，仅放行一次 tracefs 挂载。
-	  停在 APEX bootstrap 前；断点不修改 EROFS 镜像。
-	  保留只读 UFS 和恢复模式；诊断窗口拒绝其他 exec 与挂载。
+	  核对 apexd 的工厂包扫描和选包，在 loop/DM 设置前停车。
+	  保留只读 UFS、SELinux 和恢复模式；断点不改 EROFS。
 
 config TALIH_PASS2_UDOT_DIAG
 	bool "TALIH-PD1 Pass 2 向量 UDOT 兼容诊断"

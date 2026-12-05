@@ -1794,6 +1794,7 @@ static const struct talih_pass2_rc_command talih_pass2_early_init[] = {
 	{ 93, { "mount", "none", "/linkerconfig/bootstrap", "/linkerconfig", "bind", "rec" } },
 	{ 95, { "start", "ueventd" } },
 	{ 98, { "mount", "tracefs", "tracefs", "/sys/kernel/tracing", "gid=3012" } },
+	{ 103, { "exec_start", "apexd-bootstrap" } },
 };
 
 struct talih_pass2_probe {
@@ -1835,13 +1836,25 @@ static u32 talih_pass2_publish_result;
 static const char talih_pass2_tracefs_path[] = "/sys/kernel/tracing";
 static struct path talih_pass2_tracefs_target;
 static bool talih_pass2_tracefs_used;
+static bool talih_pass2_apexd_enabled;
+static struct task_struct *talih_pass2_apexd_task;
+static struct mm_struct *talih_pass2_apexd_mm;
+static DECLARE_COMPLETION(talih_pass2_apexd_done);
+static DECLARE_COMPLETION(talih_pass2_apexd_parked);
+static unsigned int talih_pass2_apexd_phase;
+static int talih_pass2_apexd_result;
+static struct callback_head talih_pass2_apexd_work;
+static unsigned long talih_pass2_apexd_sp;
+static unsigned long talih_pass2_apexd_probe;
+static unsigned long talih_pass2_apexd_loops;
 
 static void talih_pass2_ueventd_timeout(struct work_struct *work)
 {
-	pr_emerg("TALIH_PASS2_DIAG: ueventd deadline, phase=%u forks=%u reaps=%u\n",
+	pr_emerg("TALIH_PASS2_DIAG: early-init deadline, ueventd phase=%u forks=%u reaps=%u apexd phase=%u\n",
 		 READ_ONCE(talih_pass2_ueventd_phase),
 		 READ_ONCE(talih_pass2_worker_forks),
-		 READ_ONCE(talih_pass2_worker_reaps));
+		 READ_ONCE(talih_pass2_worker_reaps),
+		 READ_ONCE(talih_pass2_apexd_phase));
 	talih_pass2_stop(-ETIMEDOUT);
 }
 
@@ -1950,6 +1963,9 @@ static void talih_pass2_check_action(struct callback_head *work)
 					 ret);
 				goto reject;
 			}
+		} else if (entry->line == 103) {
+			/* 只在 L98 实际挂载验收后，才向下一服务发布准入。 */
+			smp_store_release(&talih_pass2_apexd_enabled, true);
 		}
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s admitted\n",
 			entry->line, entry->args[0]);
@@ -2002,6 +2018,13 @@ static void talih_pass2_report_mounts(void)
 	}
 }
 
+static void __noreturn talih_pass2_stop_service(int status)
+{
+	talih_pass2_report_mounts();
+	cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
+	talih_pass2_stop(status);
+}
+
 static void talih_pass2_action_return(struct callback_head *work)
 {
 	unsigned long result = untagged_addr(talih_pass2_result);
@@ -2029,12 +2052,8 @@ static void talih_pass2_action_return(struct callback_head *work)
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s returned, result=%u\n",
 			entry->line, entry->args[0], tag);
 		talih_pass2_rc_errors += tag;
-		if (tag && entry->line != 17 && entry->line != 39 && entry->line != 98) {
-			if (entry->line == 95)
-				cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
-			talih_pass2_report_mounts();
-			talih_pass2_stop(-ECANCELED);
-		}
+		if (tag && entry->line != 17 && entry->line != 39 && entry->line != 98)
+			talih_pass2_stop_service(-ECANCELED);
 		if (entry->line == 95) {
 			int status = -ETIMEDOUT;
 
@@ -2045,11 +2064,8 @@ static void talih_pass2_action_return(struct callback_head *work)
 				status, READ_ONCE(talih_pass2_ueventd_phase),
 				READ_ONCE(talih_pass2_worker_forks),
 				READ_ONCE(talih_pass2_worker_reaps), talih_pass2_rc_errors);
-			if (status) {
-				cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
-				talih_pass2_report_mounts();
-				talih_pass2_stop(status);
-			}
+			if (status)
+				talih_pass2_stop_service(status);
 		}
 		if (entry->line == 98) {
 			struct path path;
@@ -2066,12 +2082,19 @@ static void talih_pass2_action_return(struct callback_head *work)
 				path_put(&path);
 			}
 			path_put(&talih_pass2_tracefs_target);
-			cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
-			pr_emerg("TALIH_PASS2_DIAG: tracefs boundary before APEX; result=%u gate=%d mounted=%d gid=%u lookup=%d\n",
-				 tag, talih_pass2_tracefs_used, mounted, gid, ret);
-			talih_pass2_report_mounts();
-			talih_pass2_stop(tag || !talih_pass2_tracefs_used ||
-					 !mounted || gid != 3012 ? -EIO : 0);
+			pr_info("TALIH_PASS2_DIAG: tracefs boundary before APEX; result=%u gate=%d mounted=%d gid=%u lookup=%d\n",
+				tag, talih_pass2_tracefs_used, mounted, gid, ret);
+			if (tag || !talih_pass2_tracefs_used || !mounted || gid != 3012)
+				talih_pass2_stop_service(-EIO);
+		}
+		if (entry->line == 103) {
+			int status = -ETIMEDOUT;
+
+			if (wait_for_completion_timeout(&talih_pass2_apexd_done, 20 * HZ))
+				status = talih_pass2_apexd_result;
+			pr_emerg("TALIH_PASS2_DIAG: apexd boundary before activation; status=%d phase=%u\n",
+				 status, READ_ONCE(talih_pass2_apexd_phase));
+			talih_pass2_stop_service(status);
 		}
 	}
 
@@ -2340,6 +2363,146 @@ static struct talih_pass2_probe talih_pass2_ueventd_probes[] = {
 	TALIH_UEVENTD_PROBE(TALIH_UEVENTD_PUBLISH_RET, 0x394483e8U),
 };
 
+#define TALIH_APEXD_BOOTSTRAP	0x6a9b0UL
+#define TALIH_APEXD_SCAN_RET	0x6aa10UL
+#define TALIH_APEXD_ALT_BRANCH	0x6aa4cUL
+#define TALIH_APEXD_PRE_LOOP	0x6ae68UL
+
+static void __noreturn talih_pass2_park_apexd(int status)
+{
+	talih_pass2_apexd_result = status;
+	complete(&talih_pass2_apexd_done);
+	/* 保持子进程存活，不触发服务的 reboot_on_failure。 */
+	for (;;)
+		wait_for_completion(&talih_pass2_apexd_parked);
+}
+
+static bool talih_pass2_report_apex_selection(unsigned long sp)
+{
+	unsigned long vec[3], pos, end, file;
+	char path[128];
+	union {
+		u64 words[3];
+		u8 bytes[24];
+	} str;
+
+	if (!talih_pass2_read_user(sp + 0x40, vec, sizeof(vec)))
+		return false;
+	pos = untagged_addr(vec[0]);
+	end = untagged_addr(vec[1]);
+	if (end < pos || untagged_addr(vec[2]) < end ||
+	    ((pos | end) & 7) || end - pos > 16 * sizeof(file))
+		return false;
+
+	pr_info("TALIH_PASS2_DIAG: apexd selected %lu packages; loop request=%lu\n",
+		(end - pos) / sizeof(file), talih_pass2_apexd_loops);
+	for (; pos < end; pos += sizeof(file)) {
+		size_t len;
+
+		if (!talih_pass2_read_user(pos, &file, sizeof(file)) ||
+		    !talih_pass2_read_user(file, &str, sizeof(str)))
+			return false;
+		if (str.bytes[0] & 1) {
+			len = str.words[1];
+			if (len >= sizeof(path) ||
+			    !talih_pass2_read_user(str.words[2], path, len + 1))
+				return false;
+		} else {
+			len = str.bytes[0] >> 1;
+			if (len > 22)
+				return false;
+			memcpy(path, str.bytes + 1, len + 1);
+		}
+		if (!len || path[0] != '/' || path[len] || strnlen(path, len) != len)
+			return false;
+		pr_info("TALIH_PASS2_DIAG: apexd factory selection %s\n", path);
+	}
+	return true;
+}
+
+static void talih_pass2_apexd_boundary(struct callback_head *work)
+{
+	unsigned long sp = talih_pass2_apexd_sp;
+	u32 tag;
+
+	switch (talih_pass2_apexd_probe) {
+	case TALIH_APEXD_SCAN_RET:
+		if (!talih_pass2_read_user(sp + 0x80, &tag, sizeof(tag)))
+			talih_pass2_park_apexd(-EFAULT);
+		pr_info("TALIH_PASS2_DIAG: apexd factory scan returned, result=%u\n", tag);
+		if (tag)
+			talih_pass2_park_apexd(-EIO);
+		WRITE_ONCE(talih_pass2_apexd_phase, 3);
+		return;
+	case TALIH_APEXD_ALT_BRANCH:
+		pr_info("TALIH_PASS2_DIAG: apexd alternate bootstrap branch blocked\n");
+		talih_pass2_park_apexd(-EOPNOTSUPP);
+		return;
+	case TALIH_APEXD_PRE_LOOP:
+		if (!talih_pass2_report_apex_selection(sp))
+			talih_pass2_park_apexd(-EFAULT);
+		WRITE_ONCE(talih_pass2_apexd_phase, 4);
+		pr_info("TALIH_PASS2_DIAG: apexd parked before loop and DM setup\n");
+		talih_pass2_park_apexd(0);
+		return;
+	}
+	panic("TALIH_PASS2_DIAG: unexpected apexd boundary");
+}
+
+static bool talih_pass2_apexd_filter(struct uprobe_consumer *self,
+				    enum uprobe_filter_ctx ctx,
+				    struct mm_struct *mm)
+{
+	return mm == READ_ONCE(talih_pass2_apexd_mm);
+}
+
+static int talih_pass2_apexd_hit(struct uprobe_consumer *self,
+				struct pt_regs *regs)
+{
+	struct talih_pass2_probe *probe;
+
+	if (current->mm != READ_ONCE(talih_pass2_apexd_mm))
+		return 0;
+	probe = container_of(self, struct talih_pass2_probe, consumer);
+	if (current != READ_ONCE(talih_pass2_apexd_task) ||
+	    instruction_pointer(regs) != probe->pc)
+		goto reject;
+	if (probe->offset == TALIH_APEXD_BOOTSTRAP) {
+		if (talih_pass2_apexd_phase != 1 ||
+		    regs->regs[30] != probe->pc - probe->offset + 0x35250)
+			goto reject;
+		WRITE_ONCE(talih_pass2_apexd_phase, 2);
+		pr_info("TALIH_PASS2_DIAG: apexd --bootstrap dispatch reached\n");
+		return 0;
+	}
+	if (probe->offset == TALIH_APEXD_SCAN_RET) {
+		if (talih_pass2_apexd_phase != 2 || regs->regs[30] != probe->pc)
+			goto reject;
+	} else if (talih_pass2_apexd_phase != 3) {
+		goto reject;
+	}
+	talih_pass2_apexd_probe = probe->offset;
+	talih_pass2_apexd_sp = user_stack_pointer(regs);
+	talih_pass2_apexd_loops = regs->regs[0];
+	if (!task_work_add(current, &talih_pass2_apexd_work, true))
+		return 0;
+reject:
+	panic("TALIH_PASS2_DIAG: unexpected apexd probe sequence");
+}
+
+#define TALIH_APEXD_PROBE(addr, word) { \
+	.offset = (addr), .insn = (word), \
+	.consumer = { .handler = talih_pass2_apexd_hit, \
+		      .filter = talih_pass2_apexd_filter }, \
+}
+
+static struct talih_pass2_probe talih_pass2_apexd_probes[] = {
+	TALIH_APEXD_PROBE(TALIH_APEXD_BOOTSTRAP, 0xd104c3ffU),
+	TALIH_APEXD_PROBE(TALIH_APEXD_SCAN_RET, 0xb94083e8U),
+	TALIH_APEXD_PROBE(TALIH_APEXD_ALT_BRANCH, 0x94000235U),
+	TALIH_APEXD_PROBE(TALIH_APEXD_PRE_LOOP, 0x9400ccdaU),
+};
+
 static int talih_pass2_arm_action_probe(struct mm_struct *mm, struct inode *inode,
 					struct talih_pass2_probe *probe)
 {
@@ -2438,22 +2601,19 @@ int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 	return -EPERM;
 }
 
-static int talih_pass2_arm_ueventd(struct file *file)
+static int talih_pass2_check_service_context(struct mm_struct *mm,
+					    const char *domain)
 {
-	static const char domain[] = "u:r:ueventd:s0";
-	struct mm_struct *mm = current->mm;
 	unsigned long pc = instruction_pointer(current_pt_regs());
 	struct vm_area_struct *vma;
 	struct path linker;
-	unsigned long bias = 0;
+	size_t domain_len = strlen(domain);
 	char *ctx;
 	u32 sid, len;
-	unsigned int i;
 	bool match;
 	int ret;
 
-	if (!file || file_inode(file) != talih_pass2_init_inode ||
-	    !mm || mm == talih_pass2_second_mm)
+	if (!mm || mm == talih_pass2_second_mm)
 		return -EXDEV;
 	ret = kern_path("/system/bin/bootstrap/linker64", LOOKUP_FOLLOW, &linker);
 	if (ret)
@@ -2471,11 +2631,24 @@ static int talih_pass2_arm_ueventd(struct file *file)
 	ret = security_secid_to_secctx(sid, &ctx, &len);
 	if (ret)
 		return ret;
-	match = (len == sizeof(domain) || len == sizeof(domain) - 1) &&
+	match = (len == domain_len || len == domain_len + 1) &&
 		!memcmp(ctx, domain, len);
 	security_release_secctx(ctx, len);
-	if (!match)
-		return -EACCES;
+	return match ? 0 : -EACCES;
+}
+
+static int talih_pass2_arm_ueventd(struct file *file)
+{
+	struct mm_struct *mm = current->mm;
+	unsigned long bias = 0;
+	unsigned int i;
+	int ret;
+
+	if (!file || file_inode(file) != talih_pass2_init_inode)
+		return -EXDEV;
+	ret = talih_pass2_check_service_context(mm, "u:r:ueventd:s0");
+	if (ret)
+		return ret;
 
 	/* 本次诊断仅执行一次，到机器重启为止持有任务和 mm 身份。 */
 	mmgrab(mm);
@@ -2494,6 +2667,43 @@ static int talih_pass2_arm_ueventd(struct file *file)
 	}
 	WRITE_ONCE(talih_pass2_ueventd_phase, 1);
 	pr_info("TALIH_PASS2_DIAG: ueventd exec committed; bootstrap linker, domain and probes verified\n");
+	return 0;
+}
+
+bool talih_pass2_apexd_scope(void)
+{
+	struct task_struct *task = READ_ONCE(talih_pass2_apexd_task);
+
+	return task && same_thread_group(current, task);
+}
+
+static int talih_pass2_arm_apexd(struct file *file)
+{
+	struct mm_struct *mm = current->mm;
+	unsigned long bias = 0;
+	unsigned int i;
+	int ret;
+
+	if (!file)
+		return -EINVAL;
+	ret = talih_pass2_check_service_context(mm, "u:r:apexd:s0");
+	if (ret)
+		return ret;
+	mmgrab(mm);
+	WRITE_ONCE(talih_pass2_apexd_mm, mm);
+	init_task_work(&talih_pass2_apexd_work, talih_pass2_apexd_boundary);
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_apexd_probes); i++) {
+		struct talih_pass2_probe *probe = &talih_pass2_apexd_probes[i];
+
+		ret = talih_pass2_arm_action_probe(mm, file_inode(file), probe);
+		if (ret)
+			return ret;
+		if (i && bias != probe->pc - probe->offset)
+			return -ENOEXEC;
+		bias = probe->pc - probe->offset;
+	}
+	WRITE_ONCE(talih_pass2_apexd_phase, 1);
+	pr_info("TALIH_PASS2_DIAG: apexd exec committed; bootstrap linker, domain and probes verified\n");
 	return 0;
 }
 #endif
@@ -2534,9 +2744,35 @@ static bool talih_pass2_match_args(struct linux_binprm *bprm,
 }
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+enum talih_pass2_service {
+	TALIH_PASS2_EXEC_UEVENTD = 1,
+	TALIH_PASS2_EXEC_APEXD,
+};
+
+static void talih_pass2_verify_apexd(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	void *image = NULL;
+	loff_t size;
+	u32 crc;
+	int ret;
+
+	if (inode->i_sb->s_magic != 0xe0f5e1e2 || !S_ISREG(inode->i_mode))
+		talih_pass2_park_apexd(-EXDEV);
+	ret = kernel_read_file(file, &image, &size, SZ_2M, READING_UNKNOWN);
+	if (ret)
+		talih_pass2_park_apexd(ret);
+	crc = crc32_le(~0U, image, size) ^ ~0U;
+	vfree(image);
+	pr_info("TALIH_PASS2_DIAG: EROFS apexd size=%lld crc32=%08x\n", size, crc);
+	if (size != 1045328 || crc != 0x3651df37)
+		talih_pass2_park_apexd(-EBADMSG);
+}
+
 static int talih_pass2_check_service_exec(struct linux_binprm *bprm)
 {
 	static const char ueventd[] = "/system/bin/ueventd";
+	static const char apexd[] = "/system/bin/apexd\0--bootstrap";
 	bool child;
 
 	if (!talih_pass2_service_window())
@@ -2546,17 +2782,26 @@ static int talih_pass2_check_service_exec(struct linux_binprm *bprm)
 	child = task_tgid_nr(rcu_dereference(current->real_parent)) == 1;
 	rcu_read_unlock();
 
-	/* 此窗口只允许已验证 init 的一次 ueventd 交棒；也拦内核 helper。 */
-	if (child && current->mm && current->mm != talih_pass2_second_mm &&
-	    file_inode(bprm->file) == talih_pass2_init_inode && bprm->argc == 1 &&
-	    !strcmp(bprm->filename, ueventd) &&
-	    talih_pass2_match_argv(bprm, ueventd, sizeof(ueventd)) &&
-	    !cmpxchg(&talih_pass2_ueventd_task, NULL, current)) {
-		get_task_struct(current);
-		return 1;
+	if (child && current->mm && current->mm != talih_pass2_second_mm) {
+		/* 与 PID 1 核准 L103 的发布配对。 */
+		if (smp_load_acquire(&talih_pass2_apexd_enabled) &&
+		    !strcmp(bprm->filename, "/system/bin/apexd") && bprm->argc == 2 &&
+		    talih_pass2_match_argv(bprm, apexd, sizeof(apexd)) &&
+		    !cmpxchg(&talih_pass2_apexd_task, NULL, current)) {
+			get_task_struct(current);
+			talih_pass2_verify_apexd(bprm->file);
+			return TALIH_PASS2_EXEC_APEXD;
+		}
+		if (file_inode(bprm->file) == talih_pass2_init_inode && bprm->argc == 1 &&
+		    !strcmp(bprm->filename, ueventd) &&
+		    talih_pass2_match_argv(bprm, ueventd, sizeof(ueventd)) &&
+		    !cmpxchg(&talih_pass2_ueventd_task, NULL, current)) {
+			get_task_struct(current);
+			return TALIH_PASS2_EXEC_UEVENTD;
+		}
 	}
 
-	pr_warn_once("TALIH_PASS2_DIAG: unapproved exec blocked during ueventd\n");
+	pr_warn_once("TALIH_PASS2_DIAG: unapproved exec blocked during early-init services\n");
 	return -EPERM;
 }
 #endif
@@ -2661,7 +2906,14 @@ static int exec_binprm(struct linux_binprm *bprm)
 
 	ret = search_binary_handler(bprm);
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
-	if (service_exec > 0) {
+	if (service_exec == TALIH_PASS2_EXEC_APEXD) {
+		if (ret >= 0)
+			ret = talih_pass2_arm_apexd(bprm->file);
+		if (ret < 0) {
+			pr_emerg("TALIH_PASS2_DIAG: apexd exec or probe setup failed: %d\n", ret);
+			talih_pass2_park_apexd(ret);
+		}
+	} else if (service_exec == TALIH_PASS2_EXEC_UEVENTD) {
 		if (ret >= 0)
 			ret = talih_pass2_arm_ueventd(bprm->file);
 		if (ret < 0) {
