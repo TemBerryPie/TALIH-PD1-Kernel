@@ -25,6 +25,7 @@
 #include <linux/magic.h>
 #include <linux/bootmem.h>
 #include <linux/task_work.h>
+#include <linux/talih_pass2_diag.h>
 #include <linux/sched/task.h>
 #if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)
 #include <linux/susfs_def.h>
@@ -2920,6 +2921,7 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 {
 	struct path path;
 	unsigned int mnt_flags = 0, sb_flags;
+	bool diag_mount = false;
 	int retval = 0;
 
 	/* Discard magic */
@@ -2940,8 +2942,14 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 
 	retval = security_sb_mount(dev_name, &path,
 				   type_page, flags, data_page);
-	if (!retval && !may_mount())
-		retval = -EPERM;
+	if (!retval) {
+		diag_mount = talih_pass2_apex_mount_begin();
+		if (diag_mount && (IS_MNT_SHARED(real_mount(path.mnt)) ||
+				   IS_MNT_SLAVE(real_mount(path.mnt))))
+			retval = -EXDEV;
+		else if (!may_mount())
+			retval = -EPERM;
+	}
 	if (!retval && (flags & SB_MANDLOCK) && !may_mandlock())
 		retval = -EPERM;
 	if (retval)
@@ -3006,6 +3014,8 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 	}
 #endif
 dput_out:
+	if (diag_mount)
+		talih_pass2_apex_mount_end();
 	path_put(&path);
 	return retval;
 }

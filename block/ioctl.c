@@ -419,9 +419,13 @@ static inline int is_unrecognized_ioctl(int ret)
 static int blkdev_flushbuf(struct block_device *bdev, fmode_t mode,
 		unsigned cmd, unsigned long arg)
 {
+	int diag = talih_pass2_apex_block_capable(bdev->bd_dev, cmd, arg,
+						 bdev_read_only(bdev));
 	int ret;
 
-	if (!capable(CAP_SYS_ADMIN))
+	if (diag < 0)
+		return diag;
+	if (!diag && !capable(CAP_SYS_ADMIN))
 		return -EACCES;
 
 	ret = __blkdev_driver_ioctl(bdev, mode, cmd, arg);
@@ -556,16 +560,11 @@ int blkdev_ioctl(struct block_device *bdev, fmode_t mode, unsigned cmd,
 	case BLKROTATIONAL:
 		return put_ushort(arg, !blk_queue_nonrot(bdev_get_queue(bdev)));
 	case BLKRASET:
-	case BLKFRASET: {
-		int diag = talih_pass2_apex_ra_capable(bdev->bd_dev, cmd, arg);
-
-		if (diag < 0)
-			return diag;
-		if (!diag && !capable(CAP_SYS_ADMIN))
+	case BLKFRASET:
+		if (!capable(CAP_SYS_ADMIN))
 			return -EACCES;
 		bdev->bd_bdi->ra_pages = (arg * 512) / PAGE_SIZE;
 		return 0;
-	}
 	case BLKBSZSET:
 		return blkdev_bszset(bdev, mode, argp);
 	case BLKPG:

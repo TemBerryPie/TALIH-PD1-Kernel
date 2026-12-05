@@ -25,7 +25,10 @@ int talih_pass2_apex_loop_file(dev_t dev, struct file *file);
 int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
 				  const struct loop_info64 *info);
 void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro);
-int talih_pass2_apex_ra_capable(dev_t dev, unsigned int cmd, unsigned long arg);
+int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd, unsigned long arg, bool ro);
+bool talih_pass2_apex_mount_begin(void);
+void talih_pass2_apex_mount_end(void);
+int talih_pass2_apex_mount_bdev(dev_t dev, bool ro, bool whole, int flags);
 int talih_pass2_dm_capable(unsigned int command);
 int talih_pass2_check_dm_create(const struct dm_ioctl *param);
 void talih_pass2_note_dm_create(const struct dm_ioctl *param);
@@ -96,7 +99,22 @@ static inline void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int 
 {
 }
 
-static inline int talih_pass2_apex_ra_capable(dev_t dev, unsigned int cmd, unsigned long arg)
+static inline int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd,
+						 unsigned long arg, bool ro)
+{
+	return 0;
+}
+
+static inline bool talih_pass2_apex_mount_begin(void)
+{
+	return false;
+}
+
+static inline void talih_pass2_apex_mount_end(void)
+{
+}
+
+static inline int talih_pass2_apex_mount_bdev(dev_t dev, bool ro, bool whole, int flags)
 {
 	return 0;
 }

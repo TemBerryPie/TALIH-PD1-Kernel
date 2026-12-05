@@ -36,6 +36,7 @@
 #include <linux/fsnotify.h>
 #include <linux/lockdep.h>
 #include <linux/user_namespace.h>
+#include <linux/talih_pass2_diag.h>
 #include "internal.h"
 
 
@@ -1109,6 +1110,10 @@ struct dentry *mount_bdev(struct file_system_type *fs_type,
 	bdev = blkdev_get_by_path(dev_name, mode, fs_type);
 	if (IS_ERR(bdev))
 		return ERR_CAST(bdev);
+	error = talih_pass2_apex_mount_bdev(bdev->bd_dev, bdev_read_only(bdev),
+					   bdev == bdev->bd_contains, flags);
+	if (error)
+		goto error_bdev;
 
 	/*
 	 * once the super is inserted into the list by sget, s_umount
