@@ -17,6 +17,7 @@
 #include <linux/dm-ioctl.h>
 #include <linux/hdreg.h>
 #include <linux/compat.h>
+#include <linux/talih_pass2_diag.h>
 
 #include <linux/uaccess.h>
 
@@ -748,6 +749,9 @@ static int dev_create(struct file *filp, struct dm_ioctl *param, size_t param_si
 	int r, m = DM_ANY_MINOR;
 	struct mapped_device *md;
 
+	r = talih_pass2_check_dm_create(param);
+	if (r)
+		return r;
 	r = check_name(param->name);
 	if (r)
 		return r;
@@ -769,6 +773,7 @@ static int dev_create(struct file *filp, struct dm_ioctl *param, size_t param_si
 	param->flags &= ~DM_INACTIVE_PRESENT_FLAG;
 
 	__dev_status(md, param);
+	talih_pass2_note_dm_create(param);
 
 	dm_put(md);
 
@@ -1822,8 +1827,11 @@ static int ctl_ioctl(struct file *file, uint command, struct dm_ioctl __user *us
 	size_t input_param_size;
 	struct dm_ioctl param_kernel;
 
-	/* only root can play with this */
-	if (!capable(CAP_SYS_ADMIN))
+	/* 诊断授权仍执行原 CAP_SYS_ADMIN 检查。 */
+	r = talih_pass2_dm_capable(command);
+	if (r < 0)
+		return r;
+	if (!r && !capable(CAP_SYS_ADMIN))
 		return -EACCES;
 
 	if (_IOC_TYPE(command) != DM_IOCTL)

@@ -69,7 +69,11 @@
 #endif
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 #include <linux/completion.h>
+#include <linux/dm-ioctl.h>
+#include <linux/loop.h>
 #include <linux/magic.h>
+#include <linux/major.h>
+#include <linux/miscdevice.h>
 #include <linux/talih_pass2_diag.h>
 #include <linux/task_work.h>
 #include <linux/uprobes.h>
@@ -1847,6 +1851,23 @@ static struct callback_head talih_pass2_apexd_work;
 static unsigned long talih_pass2_apexd_sp;
 static unsigned long talih_pass2_apexd_probe;
 static unsigned long talih_pass2_apexd_loops;
+static unsigned long talih_pass2_apexd_arg;
+static struct path talih_pass2_loop_control;
+static struct path talih_pass2_dm_control;
+static u64 talih_pass2_loop_seen;
+static unsigned int talih_pass2_loop_new;
+static unsigned int talih_pass2_loop_old;
+static unsigned int talih_pass2_dm_count;
+static char talih_pass2_dm_name[DM_NAME_LEN];
+static bool talih_pass2_dm_created;
+static bool talih_pass2_dm_admin;
+static unsigned long talih_pass2_dm_pos;
+static unsigned long talih_pass2_dm_end;
+
+static bool talih_pass2_apexd_leader(void)
+{
+	return current == READ_ONCE(talih_pass2_apexd_task);
+}
 
 static void talih_pass2_ueventd_timeout(struct work_struct *work)
 {
@@ -2367,6 +2388,10 @@ static struct talih_pass2_probe talih_pass2_ueventd_probes[] = {
 #define TALIH_APEXD_SCAN_RET	0x6aa10UL
 #define TALIH_APEXD_ALT_BRANCH	0x6aa4cUL
 #define TALIH_APEXD_PRE_LOOP	0x6ae68UL
+#define TALIH_APEXD_LOOP_RET	0x6ae6cUL
+#define TALIH_APEXD_DM_CALL	0x6aee4UL
+#define TALIH_APEXD_DM_RET	0x6aee8UL
+#define TALIH_APEXD_ACTIVATE	0x6afdcUL
 
 static void __noreturn talih_pass2_park_apexd(int status)
 {
@@ -2420,6 +2445,80 @@ static bool talih_pass2_report_apex_selection(unsigned long sp)
 	return true;
 }
 
+static void talih_pass2_find_control(const char *name, unsigned int minor,
+				    struct path *path)
+{
+	struct inode *inode;
+	char *ctx;
+	u32 sid, len;
+	int ret;
+
+	ret = kern_path(name, LOOKUP_FOLLOW, path);
+	if (!ret) {
+		inode = d_inode(path->dentry);
+		if (!S_ISCHR(inode->i_mode) || inode->i_sb->s_magic != TMPFS_MAGIC ||
+		    inode->i_rdev != MKDEV(MISC_MAJOR, minor)) {
+			path_put(path);
+			path->dentry = NULL;
+			ret = -ENODEV;
+		} else {
+			security_inode_getsecid(inode, &sid);
+			if (!security_secid_to_secctx(sid, &ctx, &len)) {
+				pr_info("TALIH_PASS2_DIAG: apexd control %s dev=%u:%u label=%.*s\n",
+					name, MISC_MAJOR, minor, (int)len, ctx);
+				security_release_secctx(ctx, len);
+				return;
+			}
+		}
+	}
+	pr_info("TALIH_PASS2_DIAG: apexd control %s lookup=%d\n", name, ret);
+}
+
+static bool talih_pass2_dm_names(unsigned long sp)
+{
+	unsigned long vec[3], pos, end;
+
+	if (!talih_pass2_read_user(sp + 0x10, vec, sizeof(vec)))
+		return false;
+	pos = untagged_addr(vec[0]);
+	end = untagged_addr(vec[1]);
+	if (!pos || end <= pos || untagged_addr(vec[2]) < end ||
+	    ((pos | end) & 7) || (end - pos) % 24 || end - pos > 64 * 24)
+		return false;
+	talih_pass2_dm_pos = pos;
+	talih_pass2_dm_end = end;
+	pr_info("TALIH_PASS2_DIAG: apexd DM placeholder requests=%lu\n", (end - pos) / 24);
+	return true;
+}
+
+static bool talih_pass2_read_dm_name(unsigned long addr)
+{
+	union {
+		u64 words[3];
+		u8 bytes[24];
+	} str;
+	size_t len;
+	const char *chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+
+	if (untagged_addr(addr) != talih_pass2_dm_pos ||
+	    talih_pass2_dm_pos >= talih_pass2_dm_end ||
+	    !talih_pass2_read_user(addr, &str, sizeof(str)))
+		return false;
+	if (str.bytes[0] & 1) {
+		len = str.words[1];
+		if (len >= sizeof(talih_pass2_dm_name) ||
+		    !talih_pass2_read_user(str.words[2], talih_pass2_dm_name, len + 1))
+			return false;
+	} else {
+		len = str.bytes[0] >> 1;
+		if (len > 22)
+			return false;
+		memcpy(talih_pass2_dm_name, str.bytes + 1, len + 1);
+	}
+	return len && !talih_pass2_dm_name[len] &&
+	       strspn(talih_pass2_dm_name, chars) == len;
+}
+
 static void talih_pass2_apexd_boundary(struct callback_head *work)
 {
 	unsigned long sp = talih_pass2_apexd_sp;
@@ -2439,12 +2538,52 @@ static void talih_pass2_apexd_boundary(struct callback_head *work)
 		talih_pass2_park_apexd(-EOPNOTSUPP);
 		return;
 	case TALIH_APEXD_PRE_LOOP:
-		if (!talih_pass2_report_apex_selection(sp))
+		if (!talih_pass2_report_apex_selection(sp) ||
+		    !talih_pass2_dm_names(sp))
 			talih_pass2_park_apexd(-EFAULT);
+		if (!talih_pass2_apexd_loops || talih_pass2_apexd_loops > 64)
+			talih_pass2_park_apexd(-ERANGE);
+		talih_pass2_find_control("/dev/loop-control", LOOP_CTRL_MINOR,
+					&talih_pass2_loop_control);
+		talih_pass2_find_control("/dev/device-mapper", MAPPER_CTRL_MINOR,
+					&talih_pass2_dm_control);
+		if (!talih_pass2_loop_control.dentry)
+			talih_pass2_park_apexd(-ENODEV);
 		WRITE_ONCE(talih_pass2_apexd_phase, 4);
-		pr_info("TALIH_PASS2_DIAG: apexd parked before loop and DM setup\n");
-		talih_pass2_park_apexd(0);
 		return;
+	case TALIH_APEXD_LOOP_RET:
+		if (!talih_pass2_read_user(sp + 0xb0, &tag, sizeof(tag)))
+			talih_pass2_park_apexd(-EFAULT);
+		pr_info("TALIH_PASS2_DIAG: apexd loop preallocation result=%u new=%u unbound=%u requested=%lu\n",
+			tag, talih_pass2_loop_new, talih_pass2_loop_old, talih_pass2_apexd_loops);
+		if (tag || talih_pass2_loop_new + talih_pass2_loop_old != talih_pass2_apexd_loops)
+			talih_pass2_park_apexd(-EIO);
+		if (!talih_pass2_dm_control.dentry)
+			talih_pass2_park_apexd(-ENODEV);
+		WRITE_ONCE(talih_pass2_apexd_phase, 5);
+		return;
+	case TALIH_APEXD_DM_CALL:
+		if (!talih_pass2_read_dm_name(talih_pass2_apexd_arg))
+			talih_pass2_park_apexd(-EBADMSG);
+		talih_pass2_dm_created = false;
+		WRITE_ONCE(talih_pass2_apexd_phase, 6);
+		return;
+	case TALIH_APEXD_DM_RET:
+		if (talih_pass2_apexd_arg != 1 || !talih_pass2_dm_created) {
+			pr_info("TALIH_PASS2_DIAG: apexd DM placeholder failed name=%s bool=%lu created=%d\n",
+				talih_pass2_dm_name, talih_pass2_apexd_arg, talih_pass2_dm_created);
+			talih_pass2_park_apexd(-EIO);
+		}
+		talih_pass2_dm_pos += 24;
+		WRITE_ONCE(talih_pass2_apexd_phase, 5);
+		return;
+	case TALIH_APEXD_ACTIVATE:
+		if (talih_pass2_dm_pos != talih_pass2_dm_end || !talih_pass2_dm_count)
+			talih_pass2_park_apexd(-ENODATA);
+		WRITE_ONCE(talih_pass2_apexd_phase, 7);
+		pr_info("TALIH_PASS2_DIAG: apexd parked before activation; empty DM devices=%u\n",
+			talih_pass2_dm_count);
+		talih_pass2_park_apexd(0);
 	}
 	panic("TALIH_PASS2_DIAG: unexpected apexd boundary");
 }
@@ -2478,12 +2617,25 @@ static int talih_pass2_apexd_hit(struct uprobe_consumer *self,
 	if (probe->offset == TALIH_APEXD_SCAN_RET) {
 		if (talih_pass2_apexd_phase != 2 || regs->regs[30] != probe->pc)
 			goto reject;
+	} else if (probe->offset == TALIH_APEXD_LOOP_RET) {
+		if (talih_pass2_apexd_phase != 4 || regs->regs[30] != probe->pc)
+			goto reject;
+	} else if (probe->offset == TALIH_APEXD_DM_CALL ||
+		   probe->offset == TALIH_APEXD_ACTIVATE) {
+		if (talih_pass2_apexd_phase != 5)
+			goto reject;
+	} else if (probe->offset == TALIH_APEXD_DM_RET) {
+		if (talih_pass2_apexd_phase != 6 || regs->regs[30] != probe->pc)
+			goto reject;
 	} else if (talih_pass2_apexd_phase != 3) {
 		goto reject;
 	}
 	talih_pass2_apexd_probe = probe->offset;
 	talih_pass2_apexd_sp = user_stack_pointer(regs);
-	talih_pass2_apexd_loops = regs->regs[0];
+	if (probe->offset == TALIH_APEXD_PRE_LOOP)
+		talih_pass2_apexd_loops = regs->regs[0];
+	talih_pass2_apexd_arg = probe->offset == TALIH_APEXD_DM_CALL ?
+				regs->regs[1] : (u32)regs->regs[0];
 	if (!task_work_add(current, &talih_pass2_apexd_work, true))
 		return 0;
 reject:
@@ -2501,6 +2653,10 @@ static struct talih_pass2_probe talih_pass2_apexd_probes[] = {
 	TALIH_APEXD_PROBE(TALIH_APEXD_SCAN_RET, 0xb94083e8U),
 	TALIH_APEXD_PROBE(TALIH_APEXD_ALT_BRANCH, 0x94000235U),
 	TALIH_APEXD_PROBE(TALIH_APEXD_PRE_LOOP, 0x9400ccdaU),
+	TALIH_APEXD_PROBE(TALIH_APEXD_LOOP_RET, 0xb85e03a8U),
+	TALIH_APEXD_PROBE(TALIH_APEXD_DM_CALL, 0x9401e3afU),
+	TALIH_APEXD_PROBE(TALIH_APEXD_DM_RET, 0x3707ff40U),
+	TALIH_APEXD_PROBE(TALIH_APEXD_ACTIVATE, 0x94000201U),
 };
 
 static int talih_pass2_arm_action_probe(struct mm_struct *mm, struct inode *inode,
@@ -2676,6 +2832,118 @@ bool talih_pass2_apexd_scope(void)
 
 	return task && same_thread_group(current, task);
 }
+
+bool talih_pass2_apexd_control(struct inode *inode)
+{
+	unsigned int phase = READ_ONCE(talih_pass2_apexd_phase);
+	const struct path *path;
+
+	if (!talih_pass2_apexd_leader())
+		return false;
+	if (phase == 4)
+		path = &talih_pass2_loop_control;
+	else if (phase == 5 || phase == 6)
+		path = &talih_pass2_dm_control;
+	else
+		return false;
+	return path->dentry && inode == d_inode(path->dentry);
+}
+
+bool talih_pass2_apexd_entropy(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+
+	return talih_pass2_apexd_leader() && talih_pass2_apexd_phase == 6 &&
+	       !(file->f_mode & FMODE_WRITE) && S_ISCHR(inode->i_mode) &&
+	       inode->i_sb->s_magic == TMPFS_MAGIC &&
+	       (inode->i_rdev == MKDEV(MEM_MAJOR, 9) || inode->i_rdev == MKDEV(MEM_MAJOR, 8));
+}
+
+bool talih_pass2_apexd_admin_check(void)
+{
+	return talih_pass2_apexd_leader() && READ_ONCE(talih_pass2_dm_admin);
+}
+
+int talih_pass2_check_loop(unsigned int cmd, unsigned long index)
+{
+	if (!talih_pass2_apexd_scope())
+		return 0;
+	if (!talih_pass2_apexd_leader() || talih_pass2_apexd_phase != 4 ||
+	    cmd != LOOP_CTL_ADD || index >= talih_pass2_apexd_loops ||
+	    (talih_pass2_loop_seen & BIT_ULL(index))) {
+		pr_info("TALIH_PASS2_DIAG: apexd loop request blocked cmd=%x index=%lu\n",
+			cmd, index);
+		return -EPERM;
+	}
+	talih_pass2_loop_seen |= BIT_ULL(index);
+	return 1;
+}
+EXPORT_SYMBOL_GPL(talih_pass2_check_loop);
+
+void talih_pass2_note_loop(unsigned long index, int result)
+{
+	if (!talih_pass2_apexd_leader() || talih_pass2_apexd_phase != 4)
+		return;
+	if (result == -EEXIST)
+		talih_pass2_loop_old++;
+	else if (result >= 0 && (unsigned long)result == index)
+		talih_pass2_loop_new++;
+	else
+		pr_info("TALIH_PASS2_DIAG: apexd loop add index=%lu returned %d\n", index, result);
+}
+EXPORT_SYMBOL_GPL(talih_pass2_note_loop);
+
+int talih_pass2_dm_capable(unsigned int command)
+{
+	unsigned int phase = READ_ONCE(talih_pass2_apexd_phase);
+	bool allowed;
+
+	if (!talih_pass2_apexd_scope())
+		return 0;
+	if (!talih_pass2_apexd_leader() ||
+	    !((command == DM_VERSION && (phase == 5 || phase == 6)) ||
+	      (command == DM_DEV_CREATE && phase == 6 && !talih_pass2_dm_created))) {
+		pr_info("TALIH_PASS2_DIAG: apexd DM command blocked cmd=%x phase=%u\n",
+			command, phase);
+		return -EPERM;
+	}
+
+	/* 仅对当前 ioctl 内的这一次原始 capability 检查生效。 */
+	WRITE_ONCE(talih_pass2_dm_admin, true);
+	allowed = capable(CAP_SYS_ADMIN);
+	WRITE_ONCE(talih_pass2_dm_admin, false);
+	return allowed ? 1 : -EACCES;
+}
+EXPORT_SYMBOL_GPL(talih_pass2_dm_capable);
+
+int talih_pass2_check_dm_create(const struct dm_ioctl *param)
+{
+	if (!talih_pass2_apexd_scope())
+		return 0;
+	if (!talih_pass2_apexd_leader() || talih_pass2_apexd_phase != 6 ||
+	    talih_pass2_dm_created || param->target_count || param->flags ||
+	    param->dev || param->data_start || strcmp(param->name, talih_pass2_dm_name) ||
+	    strnlen(param->uuid, sizeof(param->uuid)) != 36) {
+		pr_info("TALIH_PASS2_DIAG: apexd DM create parameters rejected name=%s\n",
+			param->name);
+		return -EPERM;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(talih_pass2_check_dm_create);
+
+void talih_pass2_note_dm_create(const struct dm_ioctl *param)
+{
+	if (!talih_pass2_apexd_leader() || talih_pass2_apexd_phase != 6)
+		return;
+	if (!param->dev || param->target_count || param->open_count ||
+	    (param->flags & (DM_ACTIVE_PRESENT_FLAG | DM_INACTIVE_PRESENT_FLAG)))
+		return;
+	talih_pass2_dm_count++;
+	talih_pass2_dm_created = true;
+	pr_info("TALIH_PASS2_DIAG: apexd DM empty device %s dev=%llu\n", param->name, param->dev);
+}
+EXPORT_SYMBOL_GPL(talih_pass2_note_dm_create);
 
 static int talih_pass2_arm_apexd(struct file *file)
 {

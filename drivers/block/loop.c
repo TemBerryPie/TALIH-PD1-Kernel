@@ -75,6 +75,7 @@
 #include <linux/sysfs.h>
 #include <linux/miscdevice.h>
 #include <linux/falloc.h>
+#include <linux/talih_pass2_diag.h>
 #include <linux/uio.h>
 #include "loop.h"
 
@@ -1992,6 +1993,11 @@ static long loop_control_ioctl(struct file *file, unsigned int cmd,
 {
 	struct loop_device *lo;
 	int ret = -ENOSYS;
+	int diag;
+
+	diag = talih_pass2_check_loop(cmd, parm);
+	if (diag < 0)
+		return diag;
 
 	mutex_lock(&loop_index_mutex);
 	switch (cmd) {
@@ -1999,6 +2005,12 @@ static long loop_control_ioctl(struct file *file, unsigned int cmd,
 		ret = loop_lookup(&lo, parm);
 		if (ret >= 0) {
 			ret = -EEXIST;
+			if (diag) {
+				mutex_lock(&lo->lo_ctl_mutex);
+				if (lo->lo_state != Lo_unbound)
+					ret = -EBUSY;
+				mutex_unlock(&lo->lo_ctl_mutex);
+			}
 			break;
 		}
 		ret = loop_add(&lo, parm);
@@ -2030,6 +2042,8 @@ static long loop_control_ioctl(struct file *file, unsigned int cmd,
 		ret = loop_add(&lo, -1);
 	}
 	mutex_unlock(&loop_index_mutex);
+	if (cmd == LOOP_CTL_ADD)
+		talih_pass2_note_loop(parm, ret);
 
 	return ret;
 }

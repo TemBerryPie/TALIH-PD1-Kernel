@@ -278,7 +278,8 @@ int security_capset(struct cred *new, const struct cred *old,
 int security_capable(const struct cred *cred, struct user_namespace *ns,
 		     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope())
+	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope() &&
+	    !talih_pass2_apexd_admin_check())
 		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_AUDIT);
 }
@@ -286,7 +287,8 @@ int security_capable(const struct cred *cred, struct user_namespace *ns,
 int security_capable_noaudit(const struct cred *cred, struct user_namespace *ns,
 			     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope())
+	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope() &&
+	    !talih_pass2_apexd_admin_check())
 		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_NOAUDIT);
 }
@@ -704,7 +706,8 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 
 int security_inode_permission(struct inode *inode, int mask)
 {
-	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope())
+	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope() &&
+	    !talih_pass2_apexd_control(inode))
 		return -EROFS;
 	if (unlikely(IS_PRIVATE(inode)))
 		return 0;
@@ -894,6 +897,11 @@ void security_file_free(struct file *file)
 
 int security_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
+	struct inode *inode = file_inode(file);
+
+	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
+	    talih_pass2_apexd_scope() && !talih_pass2_apexd_control(inode))
+		return -EPERM;
 	return call_int_hook(file_ioctl, 0, file, cmd, arg);
 }
 
@@ -985,7 +993,9 @@ int security_file_open(struct file *file, const struct cred *cred)
 	if (talih_pass2_apexd_scope()) {
 		umode_t mode = file_inode(file)->i_mode;
 
-		if ((file->f_mode & FMODE_WRITE) || S_ISBLK(mode) || S_ISCHR(mode)) {
+		if (((file->f_mode & FMODE_WRITE) || S_ISBLK(mode) || S_ISCHR(mode)) &&
+		    !talih_pass2_apexd_control(file_inode(file)) &&
+		    !talih_pass2_apexd_entropy(file)) {
 			pr_warn_once("TALIH_PASS2_DIAG: apexd writable or device open blocked\n");
 			return -EPERM;
 		}
