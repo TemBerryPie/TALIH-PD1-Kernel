@@ -7,6 +7,7 @@
 struct dm_ioctl;
 struct file;
 struct inode;
+struct loop_info64;
 struct path;
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
@@ -16,7 +17,15 @@ bool talih_pass2_apexd_control(struct inode *inode);
 bool talih_pass2_apexd_entropy(struct file *file);
 bool talih_pass2_apexd_admin_check(void);
 int talih_pass2_check_loop(unsigned int cmd, unsigned long index);
-void talih_pass2_note_loop(unsigned long index, int result);
+void talih_pass2_note_loop(unsigned long index, int result, dev_t dev);
+int talih_pass2_apex_loop_get(int index, dev_t dev);
+bool talih_pass2_apex_tmpfs(struct inode *inode);
+bool talih_pass2_apex_ioctl(struct inode *inode, unsigned int cmd, unsigned long arg);
+int talih_pass2_apex_loop_file(dev_t dev, struct file *file);
+int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
+				  const struct loop_info64 *info);
+void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro);
+int talih_pass2_apex_ra_capable(dev_t dev, unsigned int cmd, unsigned long arg);
 int talih_pass2_dm_capable(unsigned int command);
 int talih_pass2_check_dm_create(const struct dm_ioctl *param);
 void talih_pass2_note_dm_create(const struct dm_ioctl *param);
@@ -52,8 +61,44 @@ static inline int talih_pass2_check_loop(unsigned int cmd, unsigned long index)
 	return 0;
 }
 
-static inline void talih_pass2_note_loop(unsigned long index, int result)
+static inline void talih_pass2_note_loop(unsigned long index, int result, dev_t dev)
 {
+}
+
+static inline int talih_pass2_apex_loop_get(int index, dev_t dev)
+{
+	return index;
+}
+
+static inline bool talih_pass2_apex_tmpfs(struct inode *inode)
+{
+	return false;
+}
+
+static inline bool talih_pass2_apex_ioctl(struct inode *inode, unsigned int cmd,
+					 unsigned long arg)
+{
+	return false;
+}
+
+static inline int talih_pass2_apex_loop_file(dev_t dev, struct file *file)
+{
+	return 0;
+}
+
+static inline int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
+						 const struct loop_info64 *info)
+{
+	return 0;
+}
+
+static inline void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro)
+{
+}
+
+static inline int talih_pass2_apex_ra_capable(dev_t dev, unsigned int cmd, unsigned long arg)
+{
+	return 0;
 }
 
 static inline int talih_pass2_dm_capable(unsigned int command)

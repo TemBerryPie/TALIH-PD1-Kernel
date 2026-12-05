@@ -8,6 +8,7 @@
 #include <linux/fs.h>
 #include <linux/blktrace_api.h>
 #include <linux/pr.h>
+#include <linux/talih_pass2_diag.h>
 #include <linux/uaccess.h>
 
 static int blkpg_ioctl(struct block_device *bdev, struct blkpg_ioctl_arg __user *arg)
@@ -555,11 +556,16 @@ int blkdev_ioctl(struct block_device *bdev, fmode_t mode, unsigned cmd,
 	case BLKROTATIONAL:
 		return put_ushort(arg, !blk_queue_nonrot(bdev_get_queue(bdev)));
 	case BLKRASET:
-	case BLKFRASET:
-		if(!capable(CAP_SYS_ADMIN))
+	case BLKFRASET: {
+		int diag = talih_pass2_apex_ra_capable(bdev->bd_dev, cmd, arg);
+
+		if (diag < 0)
+			return diag;
+		if (!diag && !capable(CAP_SYS_ADMIN))
 			return -EACCES;
 		bdev->bd_bdi->ra_pages = (arg * 512) / PAGE_SIZE;
 		return 0;
+	}
 	case BLKBSZSET:
 		return blkdev_bszset(bdev, mode, argp);
 	case BLKPG:

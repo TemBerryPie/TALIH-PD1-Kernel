@@ -707,7 +707,7 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 int security_inode_permission(struct inode *inode, int mask)
 {
 	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope() &&
-	    !talih_pass2_apexd_control(inode))
+	    !talih_pass2_apexd_control(inode) && !talih_pass2_apex_tmpfs(inode))
 		return -EROFS;
 	if (unlikely(IS_PRIVATE(inode)))
 		return 0;
@@ -878,6 +878,9 @@ int security_file_permission(struct file *file, int mask)
 {
 	int ret;
 
+	if ((mask & MAY_WRITE) && S_ISBLK(file_inode(file)->i_mode) &&
+	    talih_pass2_apexd_scope())
+		return -EROFS;
 	ret = call_int_hook(file_permission, 0, file, mask);
 	if (ret)
 		return ret;
@@ -900,7 +903,8 @@ int security_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct inode *inode = file_inode(file);
 
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
-	    talih_pass2_apexd_scope() && !talih_pass2_apexd_control(inode))
+	    talih_pass2_apexd_scope() &&
+	    (!talih_pass2_apexd_control(inode) || !talih_pass2_apex_ioctl(inode, cmd, arg)))
 		return -EPERM;
 	return call_int_hook(file_ioctl, 0, file, cmd, arg);
 }

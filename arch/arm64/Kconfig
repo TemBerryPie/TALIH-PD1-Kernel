@@ -1348,7 +1348,8 @@ config TALIH_PASS2_SECOND_STAGE_DIAG
 	  仅在正常 PID 1 已成功加载预期策略时放行一次 second_stage。
 	  按序核对启动内建命令、主 early-init 前缀和一次 ueventd 启动。
 	  记录 ueventd 冷启动及完成属性发布，仅放行一次 tracefs 挂载。
-	  核对 apexd 的工厂选包、loop 预分配和空 DM 设备，激活前停车。
+	  核对 apexd 选包、loop/DM 准备及首包只读绑定和 AVB。
+	  在 verity DM 或 APEX 挂载前停车。
 	  保留只读 UFS、SELinux 和恢复模式；断点不改 EROFS。
 
 config TALIH_PASS2_UDOT_DIAG

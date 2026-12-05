@@ -907,6 +907,9 @@ static int loop_set_fd(struct loop_device *lo, fmode_t mode,
 	if (lo->lo_state != Lo_unbound)
 		goto out_putf;
 
+	error = talih_pass2_apex_loop_file(bdev->bd_dev, file);
+	if (error)
+		goto out_putf;
 	error = loop_validate_file(file, bdev);
 	if (error)
 		goto out_putf;
@@ -1109,6 +1112,10 @@ loop_set_status(struct loop_device *lo, const struct loop_info64 *info)
 		return -ENXIO;
 	if ((unsigned int) info->lo_encrypt_key_size > LO_KEY_SIZE)
 		return -EINVAL;
+	err = talih_pass2_apex_loop_geometry(lo->lo_device->bd_dev,
+					     lo->lo_backing_file, info);
+	if (err)
+		return err;
 
 	if (lo->lo_offset != info->lo_offset ||
 	    lo->lo_sizelimit != info->lo_sizelimit) {
@@ -1466,6 +1473,8 @@ static int lo_ioctl(struct block_device *bdev, fmode_t mode,
 	default:
 		err = lo->ioctl ? lo->ioctl(lo, cmd, arg) : -EINVAL;
 	}
+	talih_pass2_note_apex_ioctl(bdev->bd_dev, cmd, err,
+				   bdev_read_only(bdev) && (lo->lo_flags & LO_FLAGS_READ_ONLY));
 	mutex_unlock(&lo->lo_ctl_mutex);
 
 out_unlocked:
@@ -2037,13 +2046,19 @@ static long loop_control_ioctl(struct file *file, unsigned int cmd,
 		break;
 	case LOOP_CTL_GET_FREE:
 		ret = loop_lookup(&lo, -1);
+		if (diag) {
+			if (ret >= 0)
+				ret = talih_pass2_apex_loop_get(ret, disk_devt(lo->lo_disk));
+			break;
+		}
 		if (ret >= 0)
 			break;
 		ret = loop_add(&lo, -1);
 	}
+	if (cmd == LOOP_CTL_ADD && diag)
+		talih_pass2_note_loop(parm, ret,
+				    ret == -EEXIST || ret >= 0 ? disk_devt(lo->lo_disk) : 0);
 	mutex_unlock(&loop_index_mutex);
-	if (cmd == LOOP_CTL_ADD)
-		talih_pass2_note_loop(parm, ret);
 
 	return ret;
 }
