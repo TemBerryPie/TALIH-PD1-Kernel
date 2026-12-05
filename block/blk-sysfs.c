@@ -11,6 +11,7 @@
 #include <linux/blktrace_api.h>
 #include <linux/blk-mq.h>
 #include <linux/blk-cgroup.h>
+#include <linux/talih_pass2_diag.h>
 
 #include "blk.h"
 #include "blk-mq.h"
@@ -102,11 +103,29 @@ queue_ra_store(struct request_queue *q, const char *page, size_t count)
 {
 	unsigned long ra_kb;
 	ssize_t ret = queue_var_store(&ra_kb, page, count);
+	bool diag = talih_pass2_apexd_scope();
 
 	if (ret < 0)
 		return ret;
 
+	if (diag) {
+		struct kobject *parent = q->kobj.parent;
+		struct gendisk *disk;
+		int err;
+
+		if (!parent || kobj_to_dev(parent)->devt != MKDEV(LOOP_MAJOR, 0))
+			return -EPERM;
+		disk = dev_to_disk(kobj_to_dev(parent));
+		if (disk->queue != q)
+			return -EPERM;
+		err = talih_pass2_apex_ra_store(disk_devt(disk), get_disk_ro(disk),
+					       page, count);
+		if (err)
+			return err;
+	}
 	q->backing_dev_info->ra_pages = ra_kb >> (PAGE_SHIFT - 10);
+	if (diag)
+		pr_info("TALIH_PASS2_DIAG: apexd loop0 read_ahead_kb applied %lu\n", ra_kb);
 
 	return ret;
 }

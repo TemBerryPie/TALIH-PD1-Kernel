@@ -707,7 +707,8 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 int security_inode_permission(struct inode *inode, int mask)
 {
 	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope() &&
-	    !talih_pass2_apexd_control(inode) && !talih_pass2_apex_tmpfs(inode))
+	    !talih_pass2_apexd_control(inode) && !talih_pass2_apex_tmpfs(inode) &&
+	    !talih_pass2_apex_ra_inode(inode))
 		return -EROFS;
 	if (unlikely(IS_PRIVATE(inode)))
 		return 0;
@@ -881,6 +882,9 @@ int security_file_permission(struct file *file, int mask)
 	if ((mask & MAY_WRITE) && S_ISBLK(file_inode(file)->i_mode) &&
 	    talih_pass2_apexd_scope())
 		return -EROFS;
+	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope() &&
+	    talih_pass2_apex_ra_inode(file_inode(file)) && !talih_pass2_apex_ra_file(file))
+		return -EROFS;
 	ret = call_int_hook(file_permission, 0, file, mask);
 	if (ret)
 		return ret;
@@ -999,7 +1003,7 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 		if (((file->f_mode & FMODE_WRITE) || S_ISBLK(mode) || S_ISCHR(mode)) &&
 		    !talih_pass2_apexd_control(file_inode(file)) &&
-		    !talih_pass2_apexd_entropy(file)) {
+		    !talih_pass2_apexd_entropy(file) && !talih_pass2_apex_ra_file(file)) {
 			pr_warn_once("TALIH_PASS2_DIAG: apexd writable or device open blocked\n");
 			return -EPERM;
 		}

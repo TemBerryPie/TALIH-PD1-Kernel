@@ -1895,6 +1895,8 @@ static bool talih_pass2_apex_mount_checked;
 static bool talih_pass2_apex_mount_open;
 static bool talih_pass2_apex_mounted;
 static struct path talih_pass2_apex_mount_path;
+static struct path talih_pass2_apex_ra_path;
+static bool talih_pass2_apex_ra_done;
 static struct callback_head talih_pass2_apex_cleanup_work;
 static const char talih_pass2_apex_target[] = "/apex/com.android.virt@3";
 static bool talih_pass2_apex_admin;
@@ -2628,6 +2630,32 @@ static int talih_pass2_prepare_apex_worker(void)
 	return nodes ? 0 : -ENODEV;
 }
 
+static void talih_pass2_pin_apex_ra(void)
+{
+	struct path actual, by_dev;
+	int ret;
+
+	if (talih_pass2_apex_package || talih_pass2_apex_dev != MKDEV(LOOP_MAJOR, 0))
+		return;
+	ret = kern_path("/sys/block/loop0/queue/read_ahead_kb", LOOKUP_FOLLOW, &actual);
+	if (ret)
+		goto report;
+	ret = kern_path("/sys/dev/block/7:0/queue/read_ahead_kb", LOOKUP_FOLLOW, &by_dev);
+	if (!ret) {
+		if (!path_equal(&actual, &by_dev) ||
+		    actual.dentry->d_sb->s_magic != SYSFS_MAGIC ||
+		    !S_ISREG(d_inode(actual.dentry)->i_mode))
+			ret = -EXDEV;
+		path_put(&by_dev);
+	}
+	if (!ret)
+		talih_pass2_apex_ra_path = actual;
+	else
+		path_put(&actual);
+report:
+	pr_info("TALIH_PASS2_DIAG: apexd loop0 read_ahead_kb lookup=%d\n", ret);
+}
+
 static bool talih_pass2_read_apex_mount(void)
 {
 	struct super_block *sb;
@@ -2743,6 +2771,7 @@ static void talih_pass2_apexd_boundary(struct callback_head *work)
 			(s32)talih_pass2_apexd_arg);
 		if (talih_pass2_apexd_arg || !talih_pass2_apex_block_size)
 			talih_pass2_park_apexd(-EIO);
+		talih_pass2_pin_apex_ra();
 		return;
 	case TALIH_APEXD_AVB_RET:
 		if (!talih_pass2_read_user(sp + 0x250, &tag, sizeof(tag)))
@@ -3239,6 +3268,33 @@ bool talih_pass2_apex_tmpfs(struct inode *inode)
 {
 	return talih_pass2_apex_worker_active() &&
 	       inode->i_sb == talih_pass2_apex_root.dentry->d_sb;
+}
+
+static bool talih_pass2_apex_ra_active(void)
+{
+	return talih_pass2_apex_worker_active() && talih_pass2_apex_ra_path.dentry &&
+	       !talih_pass2_apex_ra_done && !talih_pass2_apex_avb;
+}
+
+bool talih_pass2_apex_ra_inode(const struct inode *inode)
+{
+	return talih_pass2_apex_ra_active() && inode == d_inode(talih_pass2_apex_ra_path.dentry);
+}
+
+bool talih_pass2_apex_ra_file(const struct file *file)
+{
+	return talih_pass2_apex_ra_active() &&
+	       path_equal(&file->f_path, &talih_pass2_apex_ra_path) &&
+	       (file->f_flags & ~(O_LARGEFILE | O_CLOEXEC)) == O_RDWR;
+}
+
+int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count)
+{
+	if (!talih_pass2_apex_ra_active() || dev != talih_pass2_apex_dev || !ro ||
+	    count != 3 || memcmp(buf, "128", 3))
+		return -EPERM;
+	talih_pass2_apex_ra_done = true;
+	return 0;
 }
 
 static void talih_pass2_stop_apex_cleanup(struct callback_head *work)

@@ -11,6 +11,9 @@ struct loop_info64;
 struct path;
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+bool talih_pass2_apex_ra_inode(const struct inode *inode);
+bool talih_pass2_apex_ra_file(const struct file *file);
+int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count);
 void talih_pass2_note_policy_load(size_t size);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_apexd_control(struct inode *inode);
@@ -36,6 +39,22 @@ void talih_pass2_note_dm_create(const struct dm_ioctl *param);
 int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 			   const char *type, unsigned long flags, const void *data);
 #else
+static inline bool talih_pass2_apex_ra_inode(const struct inode *inode)
+{
+	return false;
+}
+
+static inline bool talih_pass2_apex_ra_file(const struct file *file)
+{
+	return false;
+}
+
+static inline int talih_pass2_apex_ra_store(dev_t dev, bool ro,
+					   const char *buf, size_t count)
+{
+	return 0;
+}
+
 static inline void talih_pass2_note_policy_load(size_t size)
 {
 }
