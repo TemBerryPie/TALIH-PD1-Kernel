@@ -2617,6 +2617,9 @@ static int do_add_mount(struct mount *newmnt, struct path *path, int mnt_flags)
 		return PTR_ERR(mp);
 
 	parent = real_mount(path->mnt);
+	err = talih_pass2_apex_mount_target(path, IS_MNT_SHARED(parent) || IS_MNT_SLAVE(parent));
+	if (err)
+		goto unlock;
 	err = -EINVAL;
 	if (unlikely(!check_mnt(parent))) {
 		/* that's acceptable only for automounts done in private ns */
@@ -2943,7 +2946,7 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 	retval = security_sb_mount(dev_name, &path,
 				   type_page, flags, data_page);
 	if (!retval) {
-		diag_mount = talih_pass2_apex_mount_begin();
+		diag_mount = talih_pass2_apex_mount_begin(&path);
 		if (diag_mount && (IS_MNT_SHARED(real_mount(path.mnt)) ||
 				   IS_MNT_SLAVE(real_mount(path.mnt))))
 			retval = -EXDEV;

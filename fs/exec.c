@@ -1894,6 +1894,8 @@ static bool talih_pass2_apex_mount_armed;
 static bool talih_pass2_apex_mount_checked;
 static bool talih_pass2_apex_mount_open;
 static bool talih_pass2_apex_mounted;
+static struct path talih_pass2_apex_mount_path;
+static struct callback_head talih_pass2_apex_cleanup_work;
 static const char talih_pass2_apex_target[] = "/apex/com.android.virt@3";
 static bool talih_pass2_apex_admin;
 
@@ -3056,19 +3058,34 @@ static bool talih_pass2_match_apex_mount(const char *dev_name,
 	return match;
 }
 
-bool talih_pass2_apex_mount_begin(void)
+bool talih_pass2_apex_mount_begin(const struct path *path)
 {
 	if (!talih_pass2_apex_worker_active() || !talih_pass2_apex_mount_checked ||
 	    !talih_pass2_apex_mount_armed)
 		return false;
 	talih_pass2_apex_mount_armed = false;
+	talih_pass2_apex_mount_path = *path;
+	path_get(&talih_pass2_apex_mount_path);
 	WRITE_ONCE(talih_pass2_apex_mount_open, true);
 	return true;
+}
+
+int talih_pass2_apex_mount_target(const struct path *path, bool shared_or_slave)
+{
+	if (!talih_pass2_apexd_scope())
+		return 0;
+	if (!talih_pass2_apex_worker_active() || !talih_pass2_apex_mount_open ||
+	    shared_or_slave || !path_equal(path, &talih_pass2_apex_mount_path) ||
+	    path->dentry->d_parent != talih_pass2_apex_root.dentry ||
+	    strcmp(path->dentry->d_name.name, "com.android.virt@3"))
+		return -EXDEV;
+	return 0;
 }
 
 void talih_pass2_apex_mount_end(void)
 {
 	WRITE_ONCE(talih_pass2_apex_mount_open, false);
+	path_put(&talih_pass2_apex_mount_path);
 }
 
 int talih_pass2_apex_mount_bdev(dev_t dev, bool ro, bool whole, int flags)
@@ -3224,6 +3241,15 @@ bool talih_pass2_apex_tmpfs(struct inode *inode)
 	       inode->i_sb == talih_pass2_apex_root.dentry->d_sb;
 }
 
+static void talih_pass2_stop_apex_cleanup(struct callback_head *work)
+{
+	if ((current->flags & PF_EXITING) || !current->mm) {
+		talih_pass2_finish_apexd(-EIO);
+		return;
+	}
+	talih_pass2_park_apexd(-EIO);
+}
+
 bool talih_pass2_apex_ioctl(struct inode *inode, unsigned int cmd, unsigned long arg)
 {
 	if (READ_ONCE(talih_pass2_apexd_phase) != 8)
@@ -3245,7 +3271,10 @@ bool talih_pass2_apex_ioctl(struct inode *inode, unsigned int cmd, unsigned long
 		return talih_pass2_apex_geometry && talih_pass2_apex_flushed && arg == 4096;
 	case LOOP_CLR_FD:
 		pr_info("TALIH_PASS2_DIAG: apexd requested loop cleanup before boundary\n");
-		talih_pass2_finish_apexd(-EIO);
+		WRITE_ONCE(talih_pass2_apexd_phase, 9);
+		init_task_work(&talih_pass2_apex_cleanup_work, talih_pass2_stop_apex_cleanup);
+		if (task_work_add(current, &talih_pass2_apex_cleanup_work, true))
+			talih_pass2_finish_apexd(-EIO);
 		return false;
 	case LOOP_GET_STATUS64:
 	case BLKGETSIZE64:
