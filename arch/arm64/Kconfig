@@ -1347,8 +1347,8 @@ config TALIH_PASS2_SECOND_STAGE_DIAG
 	help
 	  仅在正常 PID 1 已成功加载预期策略时放行一次 second_stage。
 	  按序核对启动内建命令、主 early-init 前缀和一次 ueventd 启动。
-	  分别记录 exec、配置与冷启动 worker，发布完成属性前停机。
-	  断点只写入新进程的私有内存页，不修改 EROFS 镜像。
+	  记录 ueventd 冷启动及完成属性发布，仅放行一次 tracefs 挂载。
+	  停在 APEX bootstrap 前；断点不修改 EROFS 镜像。
 	  保留只读 UFS 和恢复模式；诊断窗口拒绝其他 exec 与挂载。
 
 config TALIH_PASS2_UDOT_DIAG

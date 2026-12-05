@@ -4,17 +4,23 @@
 
 #include <linux/types.h>
 
+struct path;
+
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 void talih_pass2_note_policy_load(size_t size);
-bool talih_pass2_service_window(void);
+int talih_pass2_check_mount(const char *dev_name, const struct path *path,
+			   const char *type, unsigned long flags, const void *data);
 #else
 static inline void talih_pass2_note_policy_load(size_t size)
 {
 }
 
-static inline bool talih_pass2_service_window(void)
+static inline int talih_pass2_check_mount(const char *dev_name,
+					  const struct path *path,
+					  const char *type, unsigned long flags,
+					  const void *data)
 {
-	return false;
+	return 0;
 }
 #endif
 

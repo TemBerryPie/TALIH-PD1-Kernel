@@ -69,6 +69,7 @@
 #endif
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 #include <linux/completion.h>
+#include <linux/magic.h>
 #include <linux/talih_pass2_diag.h>
 #include <linux/task_work.h>
 #include <linux/uprobes.h>
@@ -1759,7 +1760,7 @@ struct talih_pass2_rc_command {
 	const char *args[7];
 };
 
-/* 主 init.rc 的 early-init 前缀：参数必须逐字匹配，不执行服务。 */
+/* 主 init.rc 的 early-init 前缀：来源、参数和顺序必须匹配。 */
 static const struct talih_pass2_rc_command talih_pass2_early_init[] = {
 	{ 17, { "write", "/proc/bootprof", "INIT:early-init" } },
 	{ 21, { "write", "/proc/sys/kernel/sysrq", "0" } },
@@ -1792,6 +1793,7 @@ static const struct talih_pass2_rc_command talih_pass2_early_init[] = {
 	{ 90, { "chmod", "644", "/linkerconfig/default/ld.config.txt" } },
 	{ 93, { "mount", "none", "/linkerconfig/bootstrap", "/linkerconfig", "bind", "rec" } },
 	{ 95, { "start", "ueventd" } },
+	{ 98, { "mount", "tracefs", "tracefs", "/sys/kernel/tracing", "gid=3012" } },
 };
 
 struct talih_pass2_probe {
@@ -1820,14 +1822,19 @@ static struct mm_struct *talih_pass2_ueventd_mm;
 static unsigned long talih_pass2_config_path;
 static bool talih_pass2_config_ok;
 static struct callback_head talih_pass2_config_work;
-static struct callback_head talih_pass2_ueventd_park_work;
+static struct callback_head talih_pass2_publish_work;
 static DECLARE_COMPLETION(talih_pass2_ueventd_done);
 static DECLARE_COMPLETION(talih_pass2_ueventd_parked);
+static DECLARE_COMPLETION(talih_pass2_cold_boot_written);
 static bool talih_pass2_ueventd_enabled;
 static unsigned int talih_pass2_ueventd_phase;
 static unsigned int talih_pass2_worker_forks;
 static unsigned int talih_pass2_worker_reaps;
 static int talih_pass2_ueventd_result;
+static u32 talih_pass2_publish_result;
+static const char talih_pass2_tracefs_path[] = "/sys/kernel/tracing";
+static struct path talih_pass2_tracefs_target;
+static bool talih_pass2_tracefs_used;
 
 static void talih_pass2_ueventd_timeout(struct work_struct *work)
 {
@@ -1933,6 +1940,16 @@ static void talih_pass2_check_action(struct callback_head *work)
 				talih_pass2_stop(-EBUSY);
 			/* 向子任务发布 watchdog 和 init 身份。 */
 			smp_store_release(&talih_pass2_ueventd_enabled, true);
+		} else if (entry->line == 98) {
+			struct path *target = &talih_pass2_tracefs_target;
+			int ret;
+
+			ret = kern_path(talih_pass2_tracefs_path, LOOKUP_DIRECTORY, target);
+			if (ret || target->dentry->d_sb->s_magic != SYSFS_MAGIC) {
+				pr_emerg("TALIH_PASS2_DIAG: tracefs target not on sysfs; lookup=%d\n",
+					 ret);
+				goto reject;
+			}
 		}
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s admitted\n",
 			entry->line, entry->args[0]);
@@ -2012,30 +2029,54 @@ static void talih_pass2_action_return(struct callback_head *work)
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s returned, result=%u\n",
 			entry->line, entry->args[0], tag);
 		talih_pass2_rc_errors += tag;
-		if (tag && entry->line != 17 && entry->line != 39) {
+		if (tag && entry->line != 17 && entry->line != 39 && entry->line != 98) {
 			if (entry->line == 95)
 				cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
 			talih_pass2_report_mounts();
 			talih_pass2_stop(-ECANCELED);
 		}
+		if (entry->line == 95) {
+			int status = -ETIMEDOUT;
+
+			pr_info("TALIH_PASS2_DIAG: init start ueventd returned; waiting for child\n");
+			if (wait_for_completion_timeout(&talih_pass2_ueventd_done, 30 * HZ))
+				status = talih_pass2_ueventd_result;
+			pr_info("TALIH_PASS2_DIAG: ueventd boundary before tracefs; status=%d phase=%u forks=%u reaps=%u rc_errors=%u\n",
+				status, READ_ONCE(talih_pass2_ueventd_phase),
+				READ_ONCE(talih_pass2_worker_forks),
+				READ_ONCE(talih_pass2_worker_reaps), talih_pass2_rc_errors);
+			if (status) {
+				cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
+				talih_pass2_report_mounts();
+				talih_pass2_stop(status);
+			}
+		}
+		if (entry->line == 98) {
+			struct path path;
+			bool mounted = false;
+			gid_t gid = (gid_t)-1;
+			int ret;
+
+			ret = kern_path(talih_pass2_tracefs_path, LOOKUP_DIRECTORY, &path);
+			if (!ret) {
+				mounted = path.mnt != talih_pass2_tracefs_target.mnt &&
+					  path.dentry == path.mnt->mnt_root &&
+					  path.dentry->d_sb->s_magic == TRACEFS_MAGIC;
+				gid = i_gid_read(d_inode(path.dentry));
+				path_put(&path);
+			}
+			path_put(&talih_pass2_tracefs_target);
+			cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
+			pr_emerg("TALIH_PASS2_DIAG: tracefs boundary before APEX; result=%u gate=%d mounted=%d gid=%u lookup=%d\n",
+				 tag, talih_pass2_tracefs_used, mounted, gid, ret);
+			talih_pass2_report_mounts();
+			talih_pass2_stop(tag || !talih_pass2_tracefs_used ||
+					 !mounted || gid != 3012 ? -EIO : 0);
+		}
 	}
 
 	talih_pass2_action_active = false;
-	if (++talih_pass2_next_action == ARRAY_SIZE(talih_pass2_builtins) +
-	    ARRAY_SIZE(talih_pass2_early_init)) {
-		int status = -ETIMEDOUT;
-
-		pr_info("TALIH_PASS2_DIAG: init start ueventd returned; waiting for child\n");
-		if (wait_for_completion_timeout(&talih_pass2_ueventd_done, 30 * HZ))
-			status = talih_pass2_ueventd_result;
-		cancel_delayed_work_sync(&talih_pass2_ueventd_watchdog);
-		pr_emerg("TALIH_PASS2_DIAG: ueventd boundary before tracefs and APEX; status=%d phase=%u forks=%u reaps=%u rc_errors=%u\n",
-			 status, READ_ONCE(talih_pass2_ueventd_phase),
-			 READ_ONCE(talih_pass2_worker_forks),
-			 READ_ONCE(talih_pass2_worker_reaps), talih_pass2_rc_errors);
-		talih_pass2_report_mounts();
-		talih_pass2_stop(status);
-	}
+	talih_pass2_next_action++;
 }
 
 static int talih_pass2_action_hit(struct uprobe_consumer *self,
@@ -2081,6 +2122,52 @@ static bool talih_pass2_second_filter(struct uprobe_consumer *self,
 	return mm == READ_ONCE(talih_pass2_second_mm);
 }
 
+struct talih_pass2_property_work {
+	struct callback_head work;
+	unsigned long name;
+	unsigned long value;
+};
+
+static void talih_pass2_report_property_add(struct callback_head *work)
+{
+	struct talih_pass2_property_work *prop;
+
+	prop = container_of(work, struct talih_pass2_property_work, work);
+	if (talih_pass2_match_string(prop->name, "ro.cold_boot_done") &&
+	    talih_pass2_match_string(prop->value, "true")) {
+		pr_info("TALIH_PASS2_DIAG: property service added ro.cold_boot_done=true\n");
+		complete(&talih_pass2_cold_boot_written);
+	}
+	kfree(prop);
+}
+
+static int talih_pass2_property_add_hit(struct uprobe_consumer *self,
+					struct pt_regs *regs)
+{
+	struct talih_pass2_property_work *prop;
+	struct talih_pass2_probe *probe;
+
+	if (current->mm != READ_ONCE(talih_pass2_second_mm) ||
+	    task_tgid_nr(current) != 1 || task_pid_nr(current) == 1 ||
+	    READ_ONCE(talih_pass2_ueventd_phase) != 4 ||
+	    (u32)regs->regs[0] != 0 || (u32)regs->regs[24] != 4)
+		return 0;
+	probe = container_of(self, struct talih_pass2_probe, consumer);
+	if (instruction_pointer(regs) != probe->pc || regs->regs[30] != probe->pc)
+		return 0;
+
+	/* x19/x20 仍持有字符串对象，离开探针锁后再读内容。 */
+	prop = kmalloc(sizeof(*prop), GFP_ATOMIC);
+	if (!prop)
+		return 0;
+	prop->name = regs->regs[19];
+	prop->value = regs->regs[20];
+	init_task_work(&prop->work, talih_pass2_report_property_add);
+	if (task_work_add(current, &prop->work, true))
+		kfree(prop);
+	return 0;
+}
+
 static struct talih_pass2_probe talih_pass2_action_probes[] = {
 	{
 		.offset = 0xe8870UL,
@@ -2094,6 +2181,13 @@ static struct talih_pass2_probe talih_pass2_action_probes[] = {
 		.insn = 0xf94003f3U,
 		.consumer = {
 			.handler = talih_pass2_action_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = 0x16bb80UL,
+		.insn = 0x37f80780U,
+		.consumer = {
+			.handler = talih_pass2_property_add_hit,
 			.filter = talih_pass2_second_filter,
 		},
 	},
@@ -2118,18 +2212,29 @@ static void talih_pass2_report_ueventd_config(struct callback_head *work)
 		name, talih_pass2_config_ok);
 }
 
-static void talih_pass2_park_ueventd(struct callback_head *work)
+static void talih_pass2_park_ueventd(int status)
 {
-	if (!talih_pass2_worker_forks ||
-	    talih_pass2_worker_forks != talih_pass2_worker_reaps)
-		talih_pass2_ueventd_result = -ECHILD;
-	WRITE_ONCE(talih_pass2_ueventd_phase, 4);
-	pr_info("TALIH_PASS2_DIAG: ueventd at coldboot pre-publish; forks=%u reaps=%u\n",
-		talih_pass2_worker_forks, talih_pass2_worker_reaps);
+	talih_pass2_ueventd_result = status;
 	complete(&talih_pass2_ueventd_done);
 
-	/* 主任务或独立超时工作统一结束诊断，不返回 EL0 发布属性。 */
+	/* 不进入后续 netlink 循环；PID 1 或超时工作结束诊断。 */
 	wait_for_completion(&talih_pass2_ueventd_parked);
+}
+
+static void talih_pass2_finish_publish(struct callback_head *work)
+{
+	int status = -EIO;
+
+	pr_info("TALIH_PASS2_DIAG: ueventd ro.cold_boot_done SetProperty returned %u\n",
+		talih_pass2_publish_result);
+	if (talih_pass2_publish_result == 1) {
+		if (wait_for_completion_timeout(&talih_pass2_cold_boot_written, 2 * HZ))
+			status = 0;
+		else
+			status = -ENODATA;
+	}
+	WRITE_ONCE(talih_pass2_ueventd_phase, 5);
+	talih_pass2_park_ueventd(status);
 }
 
 static bool talih_pass2_ueventd_filter(struct uprobe_consumer *self,
@@ -2145,6 +2250,7 @@ static bool talih_pass2_ueventd_filter(struct uprobe_consumer *self,
 #define TALIH_UEVENTD_FORK_RET	0x19d4d0UL
 #define TALIH_UEVENTD_REAP_OK	0x19d778UL
 #define TALIH_UEVENTD_PUBLISH	0x19d860UL
+#define TALIH_UEVENTD_PUBLISH_RET	0x19d868UL
 
 static int talih_pass2_ueventd_hit(struct uprobe_consumer *self,
 				   struct pt_regs *regs)
@@ -2194,7 +2300,18 @@ static int talih_pass2_ueventd_hit(struct uprobe_consumer *self,
 	case TALIH_UEVENTD_PUBLISH:
 		if (talih_pass2_ueventd_phase != 3)
 			goto reject;
-		work = &talih_pass2_ueventd_park_work;
+		WRITE_ONCE(talih_pass2_ueventd_phase, 4);
+		pr_info("TALIH_PASS2_DIAG: ueventd at coldboot pre-publish; forks=%u reaps=%u\n",
+			talih_pass2_worker_forks, talih_pass2_worker_reaps);
+		if (!talih_pass2_worker_forks ||
+		    talih_pass2_worker_forks != talih_pass2_worker_reaps)
+			goto reject;
+		break;
+	case TALIH_UEVENTD_PUBLISH_RET:
+		if (talih_pass2_ueventd_phase != 4 || regs->regs[30] != probe->pc)
+			goto reject;
+		talih_pass2_publish_result = (u32)regs->regs[0];
+		work = &talih_pass2_publish_work;
 		break;
 	default:
 		goto reject;
@@ -2220,6 +2337,7 @@ static struct talih_pass2_probe talih_pass2_ueventd_probes[] = {
 	TALIH_UEVENTD_PROBE(TALIH_UEVENTD_FORK_RET, 0x2a0003f7U),
 	TALIH_UEVENTD_PROBE(TALIH_UEVENTD_REAP_OK, 0xf940070aU),
 	TALIH_UEVENTD_PROBE(TALIH_UEVENTD_PUBLISH, 0x390497ffU),
+	TALIH_UEVENTD_PROBE(TALIH_UEVENTD_PUBLISH_RET, 0x394483e8U),
 };
 
 static int talih_pass2_arm_action_probe(struct mm_struct *mm, struct inode *inode,
@@ -2290,10 +2408,34 @@ static int talih_pass2_arm_second_stage(struct file *file)
 	return 0;
 }
 
-bool talih_pass2_service_window(void)
+static bool talih_pass2_service_window(void)
 {
 	/* 与 L95 准入时发布的诊断窗口配对。 */
 	return smp_load_acquire(&talih_pass2_ueventd_enabled);
+}
+
+int talih_pass2_check_mount(const char *dev_name, const struct path *path,
+			   const char *type, unsigned long flags, const void *data)
+{
+	static const char options[] = "gid=3012";
+
+	if (!talih_pass2_service_window())
+		return 0;
+
+	/* 仅 PID 1 的 L98 回调可设置或消费此挂载点。 */
+	if (task_pid_nr(current) == 1 && talih_pass2_action_active &&
+	    talih_pass2_tracefs_target.dentry && !talih_pass2_tracefs_used &&
+	    !flags && dev_name && !strcmp(dev_name, "tracefs") &&
+	    type && !strcmp(type, "tracefs") && data &&
+	    !strncmp(data, options, sizeof(options)) &&
+	    path_equal(path, &talih_pass2_tracefs_target)) {
+		talih_pass2_tracefs_used = true;
+		pr_info("TALIH_PASS2_DIAG: tracefs mount request admitted\n");
+		return 0;
+	}
+
+	pr_warn_once("TALIH_PASS2_DIAG: mount blocked during early-init services\n");
+	return -EPERM;
 }
 
 static int talih_pass2_arm_ueventd(struct file *file)
@@ -2339,7 +2481,7 @@ static int talih_pass2_arm_ueventd(struct file *file)
 	mmgrab(mm);
 	WRITE_ONCE(talih_pass2_ueventd_mm, mm);
 	init_task_work(&talih_pass2_config_work, talih_pass2_report_ueventd_config);
-	init_task_work(&talih_pass2_ueventd_park_work, talih_pass2_park_ueventd);
+	init_task_work(&talih_pass2_publish_work, talih_pass2_finish_publish);
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_ueventd_probes); i++) {
 		struct talih_pass2_probe *probe = &talih_pass2_ueventd_probes[i];
 

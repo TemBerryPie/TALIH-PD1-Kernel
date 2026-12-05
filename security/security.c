@@ -394,10 +394,10 @@ int security_sb_statfs(struct dentry *dentry)
 int security_sb_mount(const char *dev_name, const struct path *path,
                        const char *type, unsigned long flags, void *data)
 {
-	if (talih_pass2_service_window()) {
-		pr_warn_once("TALIH_PASS2_DIAG: mount blocked during ueventd\n");
-		return -EPERM;
-	}
+	int ret = talih_pass2_check_mount(dev_name, path, type, flags, data);
+
+	if (ret)
+		return ret;
 	return call_int_hook(sb_mount, 0, dev_name, path, type, flags, data);
 }
 
