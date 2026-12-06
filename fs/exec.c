@@ -1866,45 +1866,57 @@ static unsigned long talih_pass2_dm_pos;
 static unsigned long talih_pass2_dm_end;
 
 static const struct {
-	const char *name;
+	const char *file;
+	const char *target;
 	loff_t size;
 	u64 payload;
 } talih_pass2_apex_files[] = {
-	{ "com.android.virt.apex", 95117312, 94883840 },
-	{ "com.android.vndk.v30.apex", 114765824, 114651136 },
-	{ "com.android.runtime.apex", 12025856, 11915264 },
-	{ "com.android.i18n.apex", 41447424, 41320448 },
-	{ "com.android.tzdata.apex", 946176, 856064 },
+	{ "com.android.virt.apex", "com.android.virt@3", 95117312, 94883840 },
+	{ "com.android.vndk.v30.apex", "com.android.vndk.v30@1", 114765824, 114651136 },
+	{ "com.android.runtime.apex", "com.android.runtime@1", 12025856, 11915264 },
+	{ "com.android.i18n.apex", "com.android.i18n@1", 41447424, 41320448 },
+	{ "com.android.tzdata.apex", "com.android.tzdata@360499999", 946176, 856064 },
 };
 
 static struct path talih_pass2_apex_root;
 static struct path talih_pass2_apex_paths[ARRAY_SIZE(talih_pass2_apex_files)];
 static dev_t talih_pass2_cold_loops[64];
 static dev_t talih_pass2_loop_nodes[64];
-static struct task_struct *talih_pass2_apex_worker;
-static dev_t talih_pass2_apex_dev;
-static unsigned int talih_pass2_apex_package;
-static bool talih_pass2_apex_bound;
-static bool talih_pass2_apex_geometry;
-static bool talih_pass2_apex_block_size;
-static bool talih_pass2_apex_avb;
-static bool talih_pass2_apex_flushed;
-static bool talih_pass2_apex_direct;
-static bool talih_pass2_apex_mount_armed;
-static bool talih_pass2_apex_mount_checked;
-static bool talih_pass2_apex_mount_open;
-static bool talih_pass2_apex_mounted;
-static struct path talih_pass2_apex_mount_path;
-static struct path talih_pass2_apex_ra_path;
-static bool talih_pass2_apex_ra_done;
-static struct callback_head talih_pass2_apex_cleanup_work;
-static const char talih_pass2_apex_target[] = "/apex/com.android.virt@3";
-static bool talih_pass2_apex_admin;
+static unsigned long talih_pass2_apex_devices;
+static unsigned long talih_pass2_apex_packages;
+static unsigned long talih_pass2_apex_verified;
+static unsigned long talih_pass2_apex_aliased;
 
-static bool talih_pass2_apex_worker_active(void)
+struct talih_pass2_apex_worker {
+	struct task_struct *task;
+	struct callback_head work;
+	struct callback_head cleanup;
+	unsigned long probe, sp, arg;
+	struct path mount_path;
+	struct path version_mount;
+	struct path ra_path;
+	dev_t dev;
+	int index;
+	unsigned int package;
+	bool bound, geometry, block_size, avb, flushed, direct;
+	bool mount_armed, mount_checked, mount_open, mounted, ra_done, admin;
+	bool stopping;
+	bool binding, alias_done;
+};
+
+static struct talih_pass2_apex_worker talih_pass2_apex_workers[ARRAY_SIZE(talih_pass2_apex_files)];
+
+static struct talih_pass2_apex_worker *talih_pass2_current_apex_worker(void)
 {
-	return current == READ_ONCE(talih_pass2_apex_worker) &&
-	       READ_ONCE(talih_pass2_apexd_phase) == 8;
+	unsigned int i;
+
+	if (READ_ONCE(talih_pass2_apexd_phase) != 8)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_apex_workers); i++)
+		if (READ_ONCE(talih_pass2_apex_workers[i].task) == current &&
+		    !talih_pass2_apex_workers[i].stopping)
+			return &talih_pass2_apex_workers[i];
+	return NULL;
 }
 
 static bool talih_pass2_apexd_leader(void)
@@ -2595,7 +2607,7 @@ static int talih_pass2_prepare_apex_worker(void)
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_apex_files); i++) {
 		struct inode *inode;
 
-		snprintf(name, sizeof(name), "/system/apex/%s", talih_pass2_apex_files[i].name);
+		snprintf(name, sizeof(name), "/system/apex/%s", talih_pass2_apex_files[i].file);
 		ret = kern_path(name, LOOKUP_FOLLOW, &talih_pass2_apex_paths[i]);
 		if (ret)
 			return ret;
@@ -2630,17 +2642,19 @@ static int talih_pass2_prepare_apex_worker(void)
 	return nodes ? 0 : -ENODEV;
 }
 
-static void talih_pass2_pin_apex_ra(void)
+static void talih_pass2_pin_apex_ra(struct talih_pass2_apex_worker *worker)
 {
 	struct path actual, by_dev;
+	char name[64];
 	int ret;
 
-	if (talih_pass2_apex_package || talih_pass2_apex_dev != MKDEV(LOOP_MAJOR, 0))
-		return;
-	ret = kern_path("/sys/block/loop0/queue/read_ahead_kb", LOOKUP_FOLLOW, &actual);
+	snprintf(name, sizeof(name), "/sys/block/loop%d/queue/read_ahead_kb", worker->index);
+	ret = kern_path(name, LOOKUP_FOLLOW, &actual);
 	if (ret)
 		goto report;
-	ret = kern_path("/sys/dev/block/7:0/queue/read_ahead_kb", LOOKUP_FOLLOW, &by_dev);
+	snprintf(name, sizeof(name), "/sys/dev/block/%u:%u/queue/read_ahead_kb",
+		 MAJOR(worker->dev), MINOR(worker->dev));
+	ret = kern_path(name, LOOKUP_FOLLOW, &by_dev);
 	if (!ret) {
 		if (!path_equal(&actual, &by_dev) ||
 		    actual.dentry->d_sb->s_magic != SYSFS_MAGIC ||
@@ -2649,26 +2663,31 @@ static void talih_pass2_pin_apex_ra(void)
 		path_put(&by_dev);
 	}
 	if (!ret)
-		talih_pass2_apex_ra_path = actual;
+		worker->ra_path = actual;
 	else
 		path_put(&actual);
 report:
-	pr_info("TALIH_PASS2_DIAG: apexd loop0 read_ahead_kb lookup=%d\n", ret);
+	pr_info("TALIH_PASS2_DIAG: apexd loop%d read_ahead_kb lookup=%d\n", worker->index, ret);
 }
 
-static bool talih_pass2_read_apex_mount(void)
+static bool talih_pass2_read_apex_mount(struct talih_pass2_apex_worker *worker)
 {
 	struct super_block *sb;
 	struct path path;
+	char name[80];
 	bool match;
 
-	if (kern_path(talih_pass2_apex_target, LOOKUP_DIRECTORY, &path))
+	snprintf(name, sizeof(name), "/apex/%s", talih_pass2_apex_files[worker->package].target);
+	if (kern_path(name, LOOKUP_DIRECTORY, &path))
 		return false;
 	sb = path.dentry->d_sb;
 	match = path.mnt != talih_pass2_apex_root.mnt && path.dentry == path.mnt->mnt_root &&
-		sb->s_magic == EXT4_SUPER_MAGIC && sb->s_dev == talih_pass2_apex_dev &&
+		sb->s_magic == EXT4_SUPER_MAGIC && sb->s_dev == worker->dev &&
 		(sb->s_flags & SB_RDONLY) && __mnt_is_readonly(path.mnt);
-	path_put(&path);
+	if (match)
+		worker->version_mount = path;
+	else
+		path_put(&path);
 	return match;
 }
 
@@ -2748,83 +2767,108 @@ static void talih_pass2_apexd_boundary(struct callback_head *work)
 			talih_pass2_park_apexd(ret);
 		}
 		WRITE_ONCE(talih_pass2_apexd_phase, 8);
-		pr_info("TALIH_PASS2_DIAG: apexd entering first package activation; empty DM devices=%u\n",
+		pr_info("TALIH_PASS2_DIAG: apexd entering bootstrap package activation; empty DM devices=%u\n",
 			talih_pass2_dm_count);
 		return;
 	}
 	case TALIH_APEXD_ACT_RET:
 		if (!talih_pass2_read_user(sp + 0xb0, &tag, sizeof(tag)))
 			talih_pass2_park_apexd(-EFAULT);
-		pr_info("TALIH_PASS2_DIAG: apexd activation returned before first package boundary; result=%u\n",
-			tag);
-		talih_pass2_park_apexd(-ENODATA);
+		pr_info("TALIH_PASS2_DIAG: apexd activation result=%u verified=%lx aliased=%lx\n",
+			tag, READ_ONCE(talih_pass2_apex_verified),
+			READ_ONCE(talih_pass2_apex_aliased));
+		if (tag || READ_ONCE(talih_pass2_apex_aliased) !=
+		    GENMASK(ARRAY_SIZE(talih_pass2_apex_files) - 1, 0))
+			talih_pass2_park_apexd(-EIO);
+		talih_pass2_park_apexd(0);
 		return;
+
+	}
+	panic("TALIH_PASS2_DIAG: unexpected apexd boundary");
+}
+
+static void talih_pass2_apex_worker_boundary(struct callback_head *work)
+{
+	struct talih_pass2_apex_worker *worker;
+	unsigned long sp;
+	u32 tag;
+
+	if ((current->flags & PF_EXITING) || !current->mm) {
+		talih_pass2_finish_apexd(-ECANCELED);
+		return;
+	}
+	worker = container_of(work, struct talih_pass2_apex_worker, work);
+	if (worker != talih_pass2_current_apex_worker())
+		talih_pass2_park_apexd(-ECANCELED);
+	sp = worker->sp;
+	switch (worker->probe) {
 	case TALIH_APEXD_FLUSH_RET:
 		pr_info("TALIH_PASS2_DIAG: apexd BLKFLSBUF returned %d\n",
-			(s32)talih_pass2_apexd_arg);
-		if (talih_pass2_apexd_arg || !talih_pass2_apex_geometry)
+			(s32)worker->arg);
+		if (worker->arg || !worker->geometry)
 			talih_pass2_park_apexd(-EIO);
-		talih_pass2_apex_flushed = true;
+		worker->flushed = true;
 		return;
 	case TALIH_APEXD_BLKSZ_RET:
 		pr_info("TALIH_PASS2_DIAG: apexd LOOP_SET_BLOCK_SIZE returned %d\n",
-			(s32)talih_pass2_apexd_arg);
-		if (talih_pass2_apexd_arg || !talih_pass2_apex_block_size)
+			(s32)worker->arg);
+		if (worker->arg || !worker->block_size)
 			talih_pass2_park_apexd(-EIO);
-		talih_pass2_pin_apex_ra();
+		talih_pass2_pin_apex_ra(worker);
 		return;
 	case TALIH_APEXD_AVB_RET:
 		if (!talih_pass2_read_user(sp + 0x250, &tag, sizeof(tag)))
 			talih_pass2_park_apexd(-EFAULT);
-		pr_info("TALIH_PASS2_DIAG: apexd first AVB returned result=%u bound=%d geometry=%d blocksize=%d\n",
-			tag, talih_pass2_apex_bound, talih_pass2_apex_geometry,
-			talih_pass2_apex_block_size);
-		if (tag || !talih_pass2_apex_bound || !talih_pass2_apex_geometry ||
-		    !talih_pass2_apex_block_size)
+		pr_info("TALIH_PASS2_DIAG: apexd %s AVB returned result=%u bound=%d geometry=%d blocksize=%d\n",
+			talih_pass2_apex_files[worker->package].file, tag, worker->bound,
+			worker->geometry, worker->block_size);
+		if (tag || !worker->bound || !worker->geometry ||
+		    !worker->block_size)
 			talih_pass2_park_apexd(-EIO);
-		talih_pass2_apex_avb = true;
+		worker->avb = true;
 		return;
 	case TALIH_APEXD_DM_BRANCH:
-		if (!talih_pass2_apex_avb)
+		if (!worker->avb)
 			talih_pass2_park_apexd(-ENODATA);
-		if ((talih_pass2_apexd_arg & 1) || talih_pass2_apex_package != 0 ||
-		    talih_pass2_apex_dev != MKDEV(LOOP_MAJOR, 0)) {
-			pr_info("TALIH_PASS2_DIAG: apexd mount not armed; branch=%s package=%s\n",
-				talih_pass2_apexd_arg & 1 ? "verity-dm" : "direct-loop",
-				talih_pass2_apex_files[talih_pass2_apex_package].name);
+		if (worker->arg & 1) {
+			pr_info("TALIH_PASS2_DIAG: apexd mount not armed; branch=verity-dm package=%s\n",
+				talih_pass2_apex_files[worker->package].file);
 			talih_pass2_park_apexd(-EOPNOTSUPP);
 		}
-		talih_pass2_apex_direct = true;
+		worker->direct = true;
 		return;
 	case TALIH_APEXD_FSOFFSET:
 		pr_info("TALIH_PASS2_DIAG: apexd alternate fsoffset mount blocked\n");
 		talih_pass2_park_apexd(-EOPNOTSUPP);
 		return;
 	case TALIH_APEXD_MOUNT_CALL:
-		if (!talih_pass2_apex_direct || talih_pass2_apexd_arg ||
-		    talih_pass2_apex_mount_armed || talih_pass2_apex_mount_checked)
+		if (!worker->direct || worker->arg ||
+		    worker->mount_armed || worker->mount_checked)
 			talih_pass2_park_apexd(-EPERM);
-		talih_pass2_apex_mount_armed = true;
+		worker->mount_armed = true;
 		return;
 	case TALIH_APEXD_MOUNT_RET:
-		if (!talih_pass2_apexd_arg && talih_pass2_apex_mount_checked &&
-		    !talih_pass2_apex_mount_open)
-			talih_pass2_apex_mounted = talih_pass2_read_apex_mount();
-		pr_info("TALIH_PASS2_DIAG: apexd virt mount returned %d; ro-ext4=%d\n",
-			(s32)talih_pass2_apexd_arg, talih_pass2_apex_mounted);
-		if (!talih_pass2_apex_mounted)
+		if (!worker->arg && worker->mount_checked &&
+		    !worker->mount_open)
+			worker->mounted = talih_pass2_read_apex_mount(worker);
+		pr_info("TALIH_PASS2_DIAG: apexd %s mount returned %d; ro-ext4=%d\n",
+			talih_pass2_apex_files[worker->package].file,
+			(s32)worker->arg, worker->mounted);
+		if (!worker->mounted)
 			talih_pass2_park_apexd(-EIO);
 		return;
 	case TALIH_APEXD_MANIFEST_RET:
-		if (!talih_pass2_apex_mounted ||
+		if (!worker->mounted ||
 		    !talih_pass2_read_user(sp + 0x100, &tag, sizeof(tag)))
 			talih_pass2_park_apexd(-EFAULT);
-		WRITE_ONCE(talih_pass2_apexd_phase, 9);
-		pr_info("TALIH_PASS2_DIAG: apexd virt inner manifest returned result=%u; before alias\n",
-			tag);
-		talih_pass2_park_apexd(tag ? -EIO : 0);
+		pr_info("TALIH_PASS2_DIAG: apexd %s inner manifest result=%u\n",
+			talih_pass2_apex_files[worker->package].file, tag);
+		if (tag)
+			talih_pass2_park_apexd(-EIO);
+		set_bit(worker->package, &talih_pass2_apex_verified);
+		return;
 	}
-	panic("TALIH_PASS2_DIAG: unexpected apexd boundary");
+	panic("TALIH_PASS2_DIAG: unexpected apexd worker boundary");
 }
 
 static bool talih_pass2_apexd_filter(struct uprobe_consumer *self,
@@ -2846,16 +2890,26 @@ static void talih_pass2_park_extra_worker(struct callback_head *work)
 static int talih_pass2_apex_worker_hit(struct talih_pass2_probe *probe,
 				       struct pt_regs *regs)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 	struct callback_head *work;
+	unsigned int i;
 
 	if (!talih_pass2_apexd_scope())
 		return -EPERM;
 	if (probe->offset == TALIH_APEXD_MOUNT_IMPL) {
-		if (READ_ONCE(talih_pass2_apexd_phase) == 8 &&
-		    !cmpxchg(&talih_pass2_apex_worker, NULL, current)) {
-			get_task_struct(current);
-			pr_info("TALIH_PASS2_DIAG: apexd first mount worker reached\n");
-			return 0;
+		if (worker && worker->alias_done) {
+			worker->stopping = true;
+			worker = NULL;
+		}
+		if (!worker && READ_ONCE(talih_pass2_apexd_phase) == 8) {
+			for (i = 0; i < ARRAY_SIZE(talih_pass2_apex_workers); i++) {
+				worker = &talih_pass2_apex_workers[i];
+				if (cmpxchg(&worker->task, NULL, current))
+					continue;
+				get_task_struct(current);
+				init_task_work(&worker->work, talih_pass2_apex_worker_boundary);
+				return 0;
+			}
 		}
 		work = kmalloc(sizeof(*work), GFP_ATOMIC);
 		if (!work)
@@ -2870,11 +2924,13 @@ static int talih_pass2_apex_worker_hit(struct talih_pass2_probe *probe,
 	if (probe->offset == TALIH_APEXD_ACT_RET) {
 		if (!talih_pass2_apexd_leader() || regs->regs[30] != probe->pc)
 			return -EPERM;
-	} else if (!talih_pass2_apex_worker_active()) {
-		return -EPERM;
+		talih_pass2_apexd_probe = probe->offset;
+		talih_pass2_apexd_sp = user_stack_pointer(regs);
+		return task_work_add(current, &talih_pass2_apexd_work, true);
 	}
+	if (!worker)
+		return -EPERM;
 	switch (probe->offset) {
-	case TALIH_APEXD_ACT_RET:
 	case TALIH_APEXD_FLUSH_RET:
 	case TALIH_APEXD_BLKSZ_RET:
 	case TALIH_APEXD_AVB_RET:
@@ -2890,15 +2946,15 @@ static int talih_pass2_apex_worker_hit(struct talih_pass2_probe *probe,
 	default:
 		return -EPERM;
 	}
-	talih_pass2_apexd_probe = probe->offset;
-	talih_pass2_apexd_sp = user_stack_pointer(regs);
+	worker->probe = probe->offset;
+	worker->sp = user_stack_pointer(regs);
 	if (probe->offset == TALIH_APEXD_DM_BRANCH)
-		talih_pass2_apexd_arg = (u32)regs->regs[26];
+		worker->arg = (u32)regs->regs[26];
 	else if (probe->offset == TALIH_APEXD_MOUNT_CALL)
-		talih_pass2_apexd_arg = regs->regs[4];
+		worker->arg = regs->regs[4];
 	else
-		talih_pass2_apexd_arg = (u32)regs->regs[0];
-	return task_work_add(current, &talih_pass2_apexd_work, true);
+		worker->arg = (u32)regs->regs[0];
+	return task_work_add(current, &worker->work, true);
 }
 
 static int talih_pass2_apexd_hit(struct uprobe_consumer *self,
@@ -3061,68 +3117,153 @@ static bool talih_pass2_match_apex_mount(const char *dev_name,
 					 const struct path *path, const char *type,
 					 unsigned long flags, const void *data)
 {
-	static const char name[] = "com.android.virt@3";
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+	char node[32];
 	struct path source;
 	struct inode *inode;
 	bool match;
 
-	if (!talih_pass2_apex_worker_active() || !talih_pass2_apex_mount_armed ||
-	    talih_pass2_apex_mount_checked || !talih_pass2_apex_direct ||
-	    talih_pass2_apex_dev != MKDEV(LOOP_MAJOR, 0) || !dev_name ||
-	    (strcmp(dev_name, "/dev/block/loop0") && strcmp(dev_name, "/dev/loop0")) ||
-	    !type || strcmp(type, "ext4") || data ||
+	if (!worker || !worker->mount_armed || worker->mount_checked ||
+	    !worker->direct || !dev_name || !type || strcmp(type, "ext4") || data ||
 	    flags != (MS_RDONLY | MS_NODEV | MS_DIRSYNC | MS_NOATIME) ||
 	    path->mnt != talih_pass2_apex_root.mnt ||
 	    path->dentry->d_parent != talih_pass2_apex_root.dentry ||
 	    !S_ISDIR(d_inode(path->dentry)->i_mode) ||
-	    path->dentry->d_name.len != sizeof(name) - 1 ||
-	    memcmp(path->dentry->d_name.name, name, sizeof(name) - 1))
+	    strcmp(path->dentry->d_name.name, talih_pass2_apex_files[worker->package].target))
 		return false;
+	snprintf(node, sizeof(node), "/dev/block/loop%d", worker->index);
+	if (strcmp(dev_name, node)) {
+		snprintf(node, sizeof(node), "/dev/loop%d", worker->index);
+		if (strcmp(dev_name, node))
+			return false;
+	}
 	if (kern_path(dev_name, LOOKUP_FOLLOW, &source))
 		return false;
 	inode = d_inode(source.dentry);
 	match = S_ISBLK(inode->i_mode) && inode->i_sb->s_magic == TMPFS_MAGIC &&
-		inode->i_rdev == talih_pass2_apex_dev;
+		inode->i_rdev == worker->dev;
 	path_put(&source);
 	return match;
 }
 
-bool talih_pass2_apex_mount_begin(const struct path *path)
+static bool talih_pass2_apex_alias_name(struct talih_pass2_apex_worker *worker,
+					const struct dentry *dentry)
 {
-	if (!talih_pass2_apex_worker_active() || !talih_pass2_apex_mount_checked ||
-	    !talih_pass2_apex_mount_armed)
-		return false;
-	talih_pass2_apex_mount_armed = false;
-	talih_pass2_apex_mount_path = *path;
-	path_get(&talih_pass2_apex_mount_path);
-	WRITE_ONCE(talih_pass2_apex_mount_open, true);
-	return true;
+	const char *name = talih_pass2_apex_files[worker->package].target;
+	size_t len = strchr(name, '@') - name;
+
+	return dentry->d_name.len == len && !memcmp(dentry->d_name.name, name, len);
 }
 
-int talih_pass2_apex_mount_target(const struct path *path, bool shared_or_slave)
+static bool talih_pass2_match_apex_alias(struct talih_pass2_apex_worker *worker,
+					 const char *dev_name, const struct path *path,
+					 const char *type, unsigned long flags, const void *data)
 {
+	struct path source;
+	char name[80];
+	bool match;
+
+	if (!worker->mounted || !test_bit(worker->package, &talih_pass2_apex_verified) ||
+	    worker->binding || worker->alias_done || !dev_name || type || data ||
+	    flags != MS_BIND ||
+	    path->mnt != talih_pass2_apex_root.mnt ||
+	    path->dentry->d_parent != talih_pass2_apex_root.dentry ||
+	    !S_ISDIR(d_inode(path->dentry)->i_mode) ||
+	    !talih_pass2_apex_alias_name(worker, path->dentry))
+		return false;
+	snprintf(name, sizeof(name), "/apex/%s", talih_pass2_apex_files[worker->package].target);
+	if (strcmp(dev_name, name) || kern_path(dev_name, LOOKUP_DIRECTORY, &source))
+		return false;
+	match = path_equal(&source, &worker->version_mount);
+	path_put(&source);
+	return match;
+}
+
+int talih_pass2_apex_alias_target(const struct path *source, const struct path *target,
+				 bool has_receivers, bool recurse)
+{
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
 	if (!talih_pass2_apexd_scope())
 		return 0;
-	if (!talih_pass2_apex_worker_active() || !talih_pass2_apex_mount_open ||
-	    shared_or_slave || !path_equal(path, &talih_pass2_apex_mount_path) ||
-	    path->dentry->d_parent != talih_pass2_apex_root.dentry ||
-	    strcmp(path->dentry->d_name.name, "com.android.virt@3"))
+	if (!worker || !worker->binding || !worker->mount_open || has_receivers || recurse ||
+	    !path_equal(target, &worker->mount_path) ||
+	    target->dentry->d_parent != talih_pass2_apex_root.dentry ||
+	    !talih_pass2_apex_alias_name(worker, target->dentry) ||
+	    !path_equal(source, &worker->version_mount) || !__mnt_is_readonly(source->mnt))
 		return -EXDEV;
 	return 0;
 }
 
-void talih_pass2_apex_mount_end(void)
+void talih_pass2_apex_mount_report(const char *stage, long result)
 {
-	WRITE_ONCE(talih_pass2_apex_mount_open, false);
-	path_put(&talih_pass2_apex_mount_path);
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	if (worker && worker->mount_checked && (worker->mount_armed || worker->mount_open))
+		pr_info("TALIH_PASS2_DIAG: apexd mount %u:%u %s=%ld\n",
+			MAJOR(worker->dev), MINOR(worker->dev), stage, result);
+}
+
+bool talih_pass2_apex_mount_begin(const struct path *path)
+{
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	if (!worker || !worker->mount_checked || !worker->mount_armed)
+		return false;
+	worker->mount_armed = false;
+	worker->mount_path = *path;
+	path_get(&worker->mount_path);
+	WRITE_ONCE(worker->mount_open, true);
+	return true;
+}
+
+int talih_pass2_apex_mount_target(const struct path *path, bool has_receivers)
+{
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	if (!talih_pass2_apexd_scope())
+		return 0;
+	if (!worker || !worker->mount_open || worker->binding ||
+	    has_receivers || !path_equal(path, &worker->mount_path) ||
+	    path->dentry->d_parent != talih_pass2_apex_root.dentry ||
+	    strcmp(path->dentry->d_name.name, talih_pass2_apex_files[worker->package].target))
+		return -EXDEV;
+	return 0;
+}
+
+void talih_pass2_apex_mount_end(long result)
+{
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	WRITE_ONCE(worker->mount_open, false);
+	path_put(&worker->mount_path);
+	if (worker->binding && !result) {
+		const char *version = talih_pass2_apex_files[worker->package].target;
+		struct path alias;
+		char name[80];
+
+		snprintf(name, sizeof(name), "/apex/%.*s",
+			 (int)(strchr(version, '@') - version), version);
+		if (!kern_path(name, LOOKUP_DIRECTORY, &alias)) {
+			worker->alias_done = alias.mnt != worker->version_mount.mnt &&
+				alias.dentry == worker->version_mount.dentry &&
+				alias.dentry == alias.mnt->mnt_root && __mnt_is_readonly(alias.mnt);
+			path_put(&alias);
+		}
+		if (worker->alias_done)
+			set_bit(worker->package, &talih_pass2_apex_aliased);
+		pr_info("TALIH_PASS2_DIAG: apexd %s alias ro=%d\n", name, worker->alias_done);
+	}
 }
 
 int talih_pass2_apex_mount_bdev(dev_t dev, bool ro, bool whole, int flags)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
 	if (!talih_pass2_apexd_scope())
 		return 0;
-	if (!talih_pass2_apex_worker_active() || !talih_pass2_apex_mount_open ||
-	    !whole || !ro || dev != talih_pass2_apex_dev || !(flags & SB_RDONLY))
+	if (!worker || !worker->mount_open || worker->binding ||
+	    !whole || !ro || dev != worker->dev || !(flags & SB_RDONLY))
 		return -EPERM;
 	return 0;
 }
@@ -3130,6 +3271,7 @@ int talih_pass2_apex_mount_bdev(dev_t dev, bool ro, bool whole, int flags)
 int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 			   const char *type, unsigned long flags, const void *data)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 	static const char options[] = "gid=3012";
 
 	if (!talih_pass2_service_window())
@@ -3147,9 +3289,14 @@ int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 		return 0;
 	}
 
-	if (talih_pass2_match_apex_mount(dev_name, path, type, flags, data)) {
-		talih_pass2_apex_mount_checked = true;
-		pr_info("TALIH_PASS2_DIAG: apexd single virt ext4 mount admitted\n");
+	if (worker && talih_pass2_match_apex_mount(dev_name, path, type, flags, data)) {
+		worker->mount_checked = true;
+		pr_info("TALIH_PASS2_DIAG: apexd verified ext4 mount admitted\n");
+		return 0;
+	}
+	if (worker && talih_pass2_match_apex_alias(worker, dev_name, path, type, flags, data)) {
+		worker->binding = true;
+		worker->mount_armed = true;
 		return 0;
 	}
 	pr_warn_once("TALIH_PASS2_DIAG: mount blocked during early-init services\n");
@@ -3234,14 +3381,15 @@ bool talih_pass2_apexd_scope(void)
 
 bool talih_pass2_apexd_control(struct inode *inode)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 	unsigned int phase = READ_ONCE(talih_pass2_apexd_phase);
 	const struct path *path;
 
-	if (talih_pass2_apex_worker_active()) {
+	if (worker) {
 		return inode == d_inode(talih_pass2_loop_control.dentry) ||
-		       (talih_pass2_apex_dev && S_ISBLK(inode->i_mode) &&
+		       (worker->dev && S_ISBLK(inode->i_mode) &&
 			inode->i_sb->s_magic == TMPFS_MAGIC &&
-			inode->i_rdev == talih_pass2_apex_dev);
+			inode->i_rdev == worker->dev);
 	}
 	if (!talih_pass2_apexd_leader())
 		return false;
@@ -3266,34 +3414,42 @@ bool talih_pass2_apexd_entropy(struct file *file)
 
 bool talih_pass2_apex_tmpfs(struct inode *inode)
 {
-	return talih_pass2_apex_worker_active() &&
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	return worker &&
 	       inode->i_sb == talih_pass2_apex_root.dentry->d_sb;
 }
 
-static bool talih_pass2_apex_ra_active(void)
+static bool talih_pass2_apex_ra_active(struct talih_pass2_apex_worker *worker)
 {
-	return talih_pass2_apex_worker_active() && talih_pass2_apex_ra_path.dentry &&
-	       !talih_pass2_apex_ra_done && !talih_pass2_apex_avb;
+	return worker && worker->ra_path.dentry &&
+	       !worker->ra_done && !worker->avb;
 }
 
 bool talih_pass2_apex_ra_inode(const struct inode *inode)
 {
-	return talih_pass2_apex_ra_active() && inode == d_inode(talih_pass2_apex_ra_path.dentry);
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	return talih_pass2_apex_ra_active(worker) && inode == d_inode(worker->ra_path.dentry);
 }
 
 bool talih_pass2_apex_ra_file(const struct file *file)
 {
-	return talih_pass2_apex_ra_active() &&
-	       path_equal(&file->f_path, &talih_pass2_apex_ra_path) &&
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	return talih_pass2_apex_ra_active(worker) &&
+	       path_equal(&file->f_path, &worker->ra_path) &&
 	       (file->f_flags & ~(O_LARGEFILE | O_CLOEXEC)) == O_RDWR;
 }
 
 int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count)
 {
-	if (!talih_pass2_apex_ra_active() || dev != talih_pass2_apex_dev || !ro ||
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	if (!talih_pass2_apex_ra_active(worker) || dev != worker->dev || !ro ||
 	    count != 3 || memcmp(buf, "128", 3))
 		return -EPERM;
-	talih_pass2_apex_ra_done = true;
+	worker->ra_done = true;
 	return 0;
 }
 
@@ -3308,28 +3464,30 @@ static void talih_pass2_stop_apex_cleanup(struct callback_head *work)
 
 bool talih_pass2_apex_ioctl(struct inode *inode, unsigned int cmd, unsigned long arg)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
 	if (READ_ONCE(talih_pass2_apexd_phase) != 8)
 		return true;
-	if (!talih_pass2_apex_worker_active())
+	if (!worker)
 		return false;
 	if (S_ISCHR(inode->i_mode))
 		return cmd == LOOP_CTL_GET_FREE;
-	if (inode->i_rdev != talih_pass2_apex_dev)
+	if (inode->i_rdev != worker->dev)
 		return false;
 	switch (cmd) {
 	case LOOP_SET_FD:
-		return !talih_pass2_apex_bound;
+		return !worker->bound;
 	case LOOP_SET_STATUS64:
-		return talih_pass2_apex_bound && !talih_pass2_apex_geometry;
+		return worker->bound && !worker->geometry;
 	case BLKFLSBUF:
-		return talih_pass2_apex_geometry && !talih_pass2_apex_flushed && !arg;
+		return worker->geometry && !worker->flushed && !arg;
 	case LOOP_SET_BLOCK_SIZE:
-		return talih_pass2_apex_geometry && talih_pass2_apex_flushed && arg == 4096;
+		return worker->geometry && worker->flushed && arg == 4096;
 	case LOOP_CLR_FD:
 		pr_info("TALIH_PASS2_DIAG: apexd requested loop cleanup before boundary\n");
-		WRITE_ONCE(talih_pass2_apexd_phase, 9);
-		init_task_work(&talih_pass2_apex_cleanup_work, talih_pass2_stop_apex_cleanup);
-		if (task_work_add(current, &talih_pass2_apex_cleanup_work, true))
+		worker->stopping = true;
+		init_task_work(&worker->cleanup, talih_pass2_stop_apex_cleanup);
+		if (task_work_add(current, &worker->cleanup, true))
 			talih_pass2_finish_apexd(-EIO);
 		return false;
 	case LOOP_GET_STATUS64:
@@ -3343,18 +3501,24 @@ bool talih_pass2_apex_ioctl(struct inode *inode, unsigned int cmd, unsigned long
 
 bool talih_pass2_apexd_admin_check(void)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
 	return (talih_pass2_apexd_leader() && READ_ONCE(talih_pass2_dm_admin)) ||
-	       (talih_pass2_apex_worker_active() &&
-		(READ_ONCE(talih_pass2_apex_admin) || READ_ONCE(talih_pass2_apex_mount_open)));
+	       (worker &&
+		(READ_ONCE(worker->admin) || READ_ONCE(worker->mount_open)));
 }
 
 int talih_pass2_apex_loop_get(int index, dev_t dev)
 {
-	if (!talih_pass2_apex_worker_active() || index < 0 || !dev ||
-	    index >= ARRAY_SIZE(talih_pass2_loop_nodes) || talih_pass2_apex_bound ||
-	    talih_pass2_loop_nodes[index] != dev)
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	if (!worker || index < 0 || !dev ||
+	    index >= ARRAY_SIZE(talih_pass2_loop_nodes) || worker->bound ||
+	    talih_pass2_loop_nodes[index] != dev ||
+	    (worker->dev ? worker->dev != dev : test_and_set_bit(index, &talih_pass2_apex_devices)))
 		return -ENODEV;
-	talih_pass2_apex_dev = dev;
+	worker->dev = dev;
+	worker->index = index;
 	pr_info("TALIH_PASS2_DIAG: apexd GET_FREE index=%d dev=%u:%u\n",
 		index, MAJOR(dev), MINOR(dev));
 	return index;
@@ -3363,16 +3527,19 @@ EXPORT_SYMBOL_GPL(talih_pass2_apex_loop_get);
 
 int talih_pass2_apex_loop_file(dev_t dev, struct file *file)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 	unsigned int i;
 
 	if (!talih_pass2_apexd_scope())
 		return 0;
-	if (!talih_pass2_apex_worker_active() || !dev || dev != talih_pass2_apex_dev ||
-	    talih_pass2_apex_bound || (file->f_mode & FMODE_WRITE))
+	if (!worker || !dev || dev != worker->dev ||
+	    worker->bound || (file->f_mode & FMODE_WRITE))
 		return -EPERM;
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_apex_paths); i++) {
 		if (path_equal(&file->f_path, &talih_pass2_apex_paths[i])) {
-			talih_pass2_apex_package = i;
+			if (test_and_set_bit(i, &talih_pass2_apex_packages))
+				return -EBUSY;
+			worker->package = i;
 			return 0;
 		}
 	}
@@ -3384,12 +3551,15 @@ EXPORT_SYMBOL_GPL(talih_pass2_apex_loop_file);
 int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
 				  const struct loop_info64 *info)
 {
-	unsigned int i = talih_pass2_apex_package;
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+	unsigned int i;
 
 	if (!talih_pass2_apexd_scope())
 		return 0;
-	if (!talih_pass2_apex_worker_active() || dev != talih_pass2_apex_dev ||
-	    !talih_pass2_apex_bound || talih_pass2_apex_geometry ||
+	if (!worker)
+		return -EPERM;
+	i = worker->package;
+	if (dev != worker->dev || !worker->bound || worker->geometry ||
 	    !file || !path_equal(&file->f_path, &talih_pass2_apex_paths[i]) ||
 	    info->lo_offset != 4096 || info->lo_sizelimit != talih_pass2_apex_files[i].payload ||
 	    info->lo_encrypt_type || info->lo_encrypt_key_size ||
@@ -3404,47 +3574,52 @@ EXPORT_SYMBOL_GPL(talih_pass2_apex_loop_geometry);
 
 void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro)
 {
-	if (!talih_pass2_apex_worker_active() || dev != talih_pass2_apex_dev ||
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
+	if (!worker || dev != worker->dev ||
 	    (cmd != LOOP_SET_FD && cmd != LOOP_SET_STATUS64 && cmd != LOOP_SET_BLOCK_SIZE))
 		return;
 	pr_info("TALIH_PASS2_DIAG: apexd loop ioctl cmd=%x result=%d dev=%u:%u ro=%d package=%s\n",
 		cmd, result, MAJOR(dev), MINOR(dev), ro,
-		talih_pass2_apex_files[talih_pass2_apex_package].name);
+		talih_pass2_apex_files[worker->package].file);
 	if (result || !ro)
 		return;
 	if (cmd == LOOP_SET_FD)
-		talih_pass2_apex_bound = true;
+		worker->bound = true;
 	else if (cmd == LOOP_SET_STATUS64)
-		talih_pass2_apex_geometry = true;
+		worker->geometry = true;
 	else
-		talih_pass2_apex_block_size = true;
+		worker->block_size = true;
 }
 EXPORT_SYMBOL_GPL(talih_pass2_note_apex_ioctl);
 
 int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd, unsigned long arg, bool ro)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 	bool allowed;
 
 	if (!talih_pass2_apexd_scope())
 		return 0;
-	if (!talih_pass2_apex_worker_active() || !dev || dev != talih_pass2_apex_dev ||
-	    cmd != BLKFLSBUF || arg || !ro || !talih_pass2_apex_geometry ||
-	    talih_pass2_apex_flushed)
+	if (!worker || !dev || dev != worker->dev ||
+	    cmd != BLKFLSBUF || arg || !ro || !worker->geometry ||
+	    worker->flushed)
 		return -EPERM;
 
 	/* 只在已核定的只读 loop 缓存 ioctl 中执行原有权限检查。 */
-	WRITE_ONCE(talih_pass2_apex_admin, true);
+	WRITE_ONCE(worker->admin, true);
 	allowed = capable(CAP_SYS_ADMIN);
-	WRITE_ONCE(talih_pass2_apex_admin, false);
+	WRITE_ONCE(worker->admin, false);
 	return allowed ? 1 : -EACCES;
 }
 EXPORT_SYMBOL_GPL(talih_pass2_apex_block_capable);
 
 int talih_pass2_check_loop(unsigned int cmd, unsigned long index)
 {
+	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
+
 	if (!talih_pass2_apexd_scope())
 		return 0;
-	if (talih_pass2_apex_worker_active() && cmd == LOOP_CTL_GET_FREE)
+	if (worker && cmd == LOOP_CTL_GET_FREE)
 		return 2;
 	if (!talih_pass2_apexd_leader() || talih_pass2_apexd_phase != 4 ||
 	    cmd != LOOP_CTL_ADD || index >= talih_pass2_apexd_loops ||

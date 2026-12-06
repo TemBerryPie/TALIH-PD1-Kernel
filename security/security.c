@@ -409,6 +409,8 @@ int security_sb_mount(const char *dev_name, const struct path *path,
 
 int security_sb_umount(struct vfsmount *mnt, int flags)
 {
+	if (talih_pass2_apexd_scope())
+		return -EPERM;
 	return call_int_hook(sb_umount, 0, mnt, flags);
 }
 

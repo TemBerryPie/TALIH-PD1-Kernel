@@ -29,9 +29,12 @@ int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
 				  const struct loop_info64 *info);
 void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro);
 int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd, unsigned long arg, bool ro);
+void talih_pass2_apex_mount_report(const char *stage, long result);
+int talih_pass2_apex_alias_target(const struct path *source, const struct path *target,
+				 bool has_receivers, bool recurse);
 bool talih_pass2_apex_mount_begin(const struct path *path);
-int talih_pass2_apex_mount_target(const struct path *path, bool shared_or_slave);
-void talih_pass2_apex_mount_end(void);
+int talih_pass2_apex_mount_target(const struct path *path, bool has_receivers);
+void talih_pass2_apex_mount_end(long result);
 int talih_pass2_apex_mount_bdev(dev_t dev, bool ro, bool whole, int flags);
 int talih_pass2_dm_capable(unsigned int command);
 int talih_pass2_check_dm_create(const struct dm_ioctl *param);
@@ -125,17 +128,28 @@ static inline int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd,
 	return 0;
 }
 
+static inline void talih_pass2_apex_mount_report(const char *stage, long result)
+{
+}
+
+static inline int talih_pass2_apex_alias_target(const struct path *source,
+					       const struct path *target,
+					       bool has_receivers, bool recurse)
+{
+	return 0;
+}
+
 static inline bool talih_pass2_apex_mount_begin(const struct path *path)
 {
 	return false;
 }
 
-static inline int talih_pass2_apex_mount_target(const struct path *path, bool shared_or_slave)
+static inline int talih_pass2_apex_mount_target(const struct path *path, bool has_receivers)
 {
 	return 0;
 }
 
-static inline void talih_pass2_apex_mount_end(void)
+static inline void talih_pass2_apex_mount_end(long result)
 {
 }
 

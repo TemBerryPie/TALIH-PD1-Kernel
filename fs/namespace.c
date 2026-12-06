@@ -2349,6 +2349,11 @@ static int do_loopback(struct path *path, const char *old_name,
 	old = real_mount(old_path.mnt);
 	parent = real_mount(path->mnt);
 
+	err = talih_pass2_apex_alias_target(&old_path, path, !list_empty(&parent->mnt_share) ||
+					   !list_empty(&parent->mnt_slave_list), recurse);
+	if (err)
+		goto out2;
+
 	err = -EINVAL;
 	if (IS_MNT_UNBINDABLE(old))
 		goto out2;
@@ -2617,7 +2622,10 @@ static int do_add_mount(struct mount *newmnt, struct path *path, int mnt_flags)
 		return PTR_ERR(mp);
 
 	parent = real_mount(path->mnt);
-	err = talih_pass2_apex_mount_target(path, IS_MNT_SHARED(parent) || IS_MNT_SLAVE(parent));
+	/* 在 namespace_lock 内核对接收者；不改变挂载传播属性。 */
+	err = talih_pass2_apex_mount_target(path, !list_empty(&parent->mnt_share) ||
+					  !list_empty(&parent->mnt_slave_list));
+	talih_pass2_apex_mount_report("target", err);
 	if (err)
 		goto unlock;
 	err = -EINVAL;
@@ -2674,6 +2682,7 @@ static int do_new_mount(struct path *path, const char *fstype, int sb_flags,
 		mnt = fs_set_subtype(mnt, fstype);
 
 	put_filesystem(type);
+	talih_pass2_apex_mount_report("vfs_kern_mount", PTR_ERR_OR_ZERO(mnt));
 	if (IS_ERR(mnt))
 		return PTR_ERR(mnt);
 
@@ -2945,13 +2954,18 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 
 	retval = security_sb_mount(dev_name, &path,
 				   type_page, flags, data_page);
+	talih_pass2_apex_mount_report("sb_mount", retval);
 	if (!retval) {
 		diag_mount = talih_pass2_apex_mount_begin(&path);
-		if (diag_mount && (IS_MNT_SHARED(real_mount(path.mnt)) ||
-				   IS_MNT_SLAVE(real_mount(path.mnt))))
-			retval = -EXDEV;
-		else if (!may_mount())
+		if (diag_mount) {
+			struct mount *parent = real_mount(path.mnt);
+
+			talih_pass2_apex_mount_report("shared", !!IS_MNT_SHARED(parent));
+			talih_pass2_apex_mount_report("slave", !!IS_MNT_SLAVE(parent));
+		}
+		if (!may_mount())
 			retval = -EPERM;
+		talih_pass2_apex_mount_report("may_mount", retval);
 	}
 	if (!retval && (flags & SB_MANDLOCK) && !may_mandlock())
 		retval = -EPERM;
@@ -3017,8 +3031,9 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 	}
 #endif
 dput_out:
+	talih_pass2_apex_mount_report("syscall", retval);
 	if (diag_mount)
-		talih_pass2_apex_mount_end();
+		talih_pass2_apex_mount_end(retval);
 	path_put(&path);
 	return retval;
 }

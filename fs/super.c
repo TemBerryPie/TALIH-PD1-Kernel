@@ -1108,10 +1108,12 @@ struct dentry *mount_bdev(struct file_system_type *fs_type,
 		mode |= FMODE_WRITE;
 
 	bdev = blkdev_get_by_path(dev_name, mode, fs_type);
+	talih_pass2_apex_mount_report("blkdev_get", PTR_ERR_OR_ZERO(bdev));
 	if (IS_ERR(bdev))
 		return ERR_CAST(bdev);
 	error = talih_pass2_apex_mount_bdev(bdev->bd_dev, bdev_read_only(bdev),
 					   bdev == bdev->bd_contains, flags);
+	talih_pass2_apex_mount_report("bdev_guard", error);
 	if (error)
 		goto error_bdev;
 
@@ -1129,6 +1131,7 @@ struct dentry *mount_bdev(struct file_system_type *fs_type,
 	s = sget(fs_type, test_bdev_super, set_bdev_super, flags | SB_NOSEC,
 		 bdev);
 	mutex_unlock(&bdev->bd_fsfreeze_mutex);
+	talih_pass2_apex_mount_report("sget", PTR_ERR_OR_ZERO(s));
 	if (IS_ERR(s))
 		goto error_s;
 
@@ -1154,6 +1157,7 @@ struct dentry *mount_bdev(struct file_system_type *fs_type,
 		snprintf(s->s_id, sizeof(s->s_id), "%pg", bdev);
 		sb_set_blocksize(s, block_size(bdev));
 		error = fill_super(s, data, flags & SB_SILENT ? 1 : 0);
+		talih_pass2_apex_mount_report("fill_super", error);
 		if (error) {
 			deactivate_locked_super(s);
 			goto error;
