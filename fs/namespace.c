@@ -2312,8 +2312,10 @@ static int do_change_type(struct path *path, int ms_flags)
 int talih_pass2_apex_make_private(const struct path *path)
 {
 	struct mount *mnt = real_mount(path->mnt);
-	struct mount *peer;
-	unsigned int peers = 0;
+	struct mount *peer, *slave;
+	const char *reason = "ownership";
+	unsigned int peers = 0, slaves = 0;
+	bool same_root_peer = false;
 	int ret;
 
 	if (task_pid_nr(current) != 1 || path->dentry != path->mnt->mnt_root ||
@@ -2327,24 +2329,36 @@ int talih_pass2_apex_make_private(const struct path *path)
 
 	namespace_lock();
 	ret = -EXDEV;
-	if (!check_mnt(mnt) || IS_MNT_SLAVE(mnt) || !list_empty(&mnt->mnt_mounts) ||
-	    !list_empty(&mnt->mnt_slave_list))
+	if (!check_mnt(mnt) || IS_MNT_SLAVE(mnt) || IS_MNT_UNBINDABLE(mnt))
 		goto out;
+	reason = "peer";
 	list_for_each_entry(peer, &mnt->mnt_share, mnt_share) {
-		if (!peer->mnt_ns || peer->mnt_ns == mnt->mnt_ns ||
-		    peer->mnt.mnt_sb != mnt->mnt.mnt_sb ||
-		    peer->mnt.mnt_root != mnt->mnt.mnt_root ||
-		    peer->mnt_mountpoint != mnt->mnt_mountpoint || ++peers > 8)
+		if (++peers > 64 || !peer->mnt_ns || peer->mnt.mnt_sb != mnt->mnt.mnt_sb)
+			goto out;
+		if (peer->mnt.mnt_root == mnt->mnt.mnt_root)
+			same_root_peer = true;
+	}
+	reason = "slave";
+	list_for_each_entry(slave, &mnt->mnt_slave_list, mnt_slave) {
+		/* 原生转换会将这些 slave 移交给一个同根 peer。 */
+		if (++slaves > 64 || !same_root_peer || !slave->mnt_ns ||
+		    slave->mnt_master != mnt || slave->mnt.mnt_sb != mnt->mnt.mnt_sb)
 			goto out;
 	}
-	/* 非递归：只将本 namespace 的 /apex 从同一 tmpfs 的 peer 组摘出。 */
+	/* 非递归，只改变锁定的 /apex，不移动或改写其子挂载。 */
 	lock_mount_hash();
 	change_mnt_propagation(mnt, MS_PRIVATE);
 	unlock_mount_hash();
+	reason = "postcheck";
+	if (IS_MNT_SHARED(mnt) || IS_MNT_SLAVE(mnt) ||
+	    !list_empty(&mnt->mnt_share) || !list_empty(&mnt->mnt_slave_list))
+		goto out;
+	reason = "private";
 	ret = 0;
 out:
-	pr_info("TALIH_PASS2_DIAG: bootstrap /apex isolation=%d peers=%u shared=%d slave=%d\n",
-		ret, peers, !!IS_MNT_SHARED(mnt), !!IS_MNT_SLAVE(mnt));
+	pr_info("TALIH_PASS2_DIAG: bootstrap /apex isolation=%d %s peers=%u slaves=%u children=%d shared=%d slave=%d\n",
+		ret, reason, peers, slaves, !list_empty(&mnt->mnt_mounts),
+		!!IS_MNT_SHARED(mnt), !!IS_MNT_SLAVE(mnt));
 	namespace_unlock();
 	return ret;
 }
