@@ -279,7 +279,8 @@ int security_capset(struct cred *new, const struct cred *old,
 int security_capable(const struct cred *cred, struct user_namespace *ns,
 		     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && (talih_pass2_linker_scope() ||
+	if (cap == CAP_SYS_ADMIN && (talih_pass2_prng_scope() ||
+				     talih_pass2_linker_scope() ||
 	    (talih_pass2_apexd_scope() && !talih_pass2_apexd_admin_check())))
 		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_AUDIT);
@@ -288,7 +289,8 @@ int security_capable(const struct cred *cred, struct user_namespace *ns,
 int security_capable_noaudit(const struct cred *cred, struct user_namespace *ns,
 			     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && (talih_pass2_linker_scope() ||
+	if (cap == CAP_SYS_ADMIN && (talih_pass2_prng_scope() ||
+				     talih_pass2_linker_scope() ||
 	    (talih_pass2_apexd_scope() && !talih_pass2_apexd_admin_check())))
 		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_NOAUDIT);
@@ -410,7 +412,7 @@ int security_sb_mount(const char *dev_name, const struct path *path,
 
 int security_sb_umount(struct vfsmount *mnt, int flags)
 {
-	if (talih_pass2_apexd_scope() || talih_pass2_linker_scope())
+	if (talih_pass2_apexd_scope() || talih_pass2_linker_scope() || talih_pass2_prng_scope())
 		return -EPERM;
 	return call_int_hook(sb_umount, 0, mnt, flags);
 }
@@ -713,6 +715,9 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 
 int security_inode_permission(struct inode *inode, int mask)
 {
+	if ((mask & MAY_WRITE) && talih_pass2_prng_scope() &&
+	    !talih_pass2_prng_volatile_inode(inode))
+		return -EROFS;
 	if ((mask & MAY_WRITE) && talih_pass2_linker_scope() && !talih_pass2_linker_inode(inode))
 		return -EROFS;
 	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope() &&
@@ -745,10 +750,12 @@ int security_inode_getattr(const struct path *path)
 }
 
 int security_inode_setxattr(struct dentry *dentry, const char *name,
-			    const void *value, size_t size, int flags)
+				    const void *value, size_t size, int flags)
 {
 	int ret;
 
+	if (talih_pass2_prng_scope() || !talih_pass2_restorecon_allowed(dentry))
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
 	/*
@@ -795,6 +802,8 @@ int security_inode_removexattr(struct dentry *dentry, const char *name)
 {
 	int ret;
 
+	if (talih_pass2_prng_scope() || !talih_pass2_restorecon_allowed(dentry))
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
 	/*
@@ -888,6 +897,8 @@ int security_file_permission(struct file *file, int mask)
 {
 	int ret;
 
+	if (talih_pass2_prng_scope() && !talih_pass2_prng_file(file, mask & MAY_WRITE, false))
+		return -EPERM;
 	if ((mask & MAY_WRITE) && talih_pass2_linker_scope() &&
 	    file_inode(file)->i_sb->s_magic != PIPEFS_MAGIC &&
 	    file_inode(file)->i_sb->s_magic != DEVPTS_SUPER_MAGIC &&
@@ -920,7 +931,8 @@ int security_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct inode *inode = file_inode(file);
 
-	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) && talih_pass2_linker_scope())
+	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
+	    (talih_pass2_linker_scope() || talih_pass2_prng_scope()))
 		return -EPERM;
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
 	    talih_pass2_apexd_scope() &&
@@ -1014,6 +1026,9 @@ int security_file_open(struct file *file, const struct cred *cred)
 {
 	int ret;
 
+	if (talih_pass2_prng_scope() &&
+	    !talih_pass2_prng_file(file, file->f_mode & FMODE_WRITE, true))
+		return -EPERM;
 	if (talih_pass2_linker_scope()) {
 		umode_t mode = file_inode(file)->i_mode;
 
@@ -1042,7 +1057,7 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 int security_task_alloc(struct task_struct *task, unsigned long clone_flags)
 {
-	if (talih_pass2_linker_scope() ||
+	if (talih_pass2_prng_scope() || talih_pass2_linker_scope() ||
 	    (!(clone_flags & CLONE_THREAD) && talih_pass2_apexd_scope()))
 		return -EPERM;
 	return call_int_hook(task_alloc, 0, task, clone_flags);
@@ -1410,6 +1425,8 @@ EXPORT_SYMBOL(security_unix_may_send);
 
 int security_socket_create(int family, int type, int protocol, int kern)
 {
+	if (talih_pass2_prng_scope())
+		return -EPERM;
 	return call_int_hook(socket_create, 0, family, type, protocol, kern);
 }
 
@@ -1427,6 +1444,8 @@ int security_socket_bind(struct socket *sock, struct sockaddr *address, int addr
 
 int security_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)
 {
+	if (talih_pass2_prng_scope())
+		return -EPERM;
 	return call_int_hook(socket_connect, 0, sock, address, addrlen);
 }
 
