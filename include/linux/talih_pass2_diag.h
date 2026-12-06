@@ -29,6 +29,7 @@ int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
 				  const struct loop_info64 *info);
 void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro);
 int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd, unsigned long arg, bool ro);
+int talih_pass2_apex_make_private(const struct path *path);
 void talih_pass2_apex_mount_report(const char *stage, long result);
 int talih_pass2_apex_alias_target(const struct path *source, const struct path *target,
 				 bool has_receivers, bool recurse);

@@ -1879,6 +1879,7 @@ static const struct {
 };
 
 static struct path talih_pass2_apex_root;
+static bool talih_pass2_apex_isolating;
 static struct path talih_pass2_apex_paths[ARRAY_SIZE(talih_pass2_apex_files)];
 static dev_t talih_pass2_cold_loops[64];
 static dev_t talih_pass2_loop_nodes[64];
@@ -1994,6 +1995,23 @@ static bool talih_pass2_match_rc(const struct talih_pass2_rc_command *entry,
 	return false;
 }
 
+static int talih_pass2_prepare_apex_root(void)
+{
+	int ret;
+
+	ret = kern_path("/apex", LOOKUP_DIRECTORY, &talih_pass2_apex_root);
+	if (ret)
+		return ret;
+	talih_pass2_apex_isolating = true;
+	ret = talih_pass2_apex_make_private(&talih_pass2_apex_root);
+	talih_pass2_apex_isolating = false;
+	if (ret) {
+		path_put(&talih_pass2_apex_root);
+		memset(&talih_pass2_apex_root, 0, sizeof(talih_pass2_apex_root));
+	}
+	return ret;
+}
+
 static void talih_pass2_check_action(struct callback_head *work)
 {
 	unsigned long subcontext, command[5], functor[2], invoke, begin, end;
@@ -2040,6 +2058,13 @@ static void talih_pass2_check_action(struct callback_head *work)
 				goto reject;
 			}
 		} else if (entry->line == 103) {
+			int ret = talih_pass2_prepare_apex_root();
+
+			if (ret) {
+				pr_emerg("TALIH_PASS2_DIAG: cannot isolate bootstrap /apex: %d\n",
+					 ret);
+				talih_pass2_stop(ret);
+			}
 			/* 只在 L98 实际挂载验收后，才向下一服务发布准入。 */
 			smp_store_release(&talih_pass2_apexd_enabled, true);
 		}
@@ -2598,12 +2623,13 @@ static int talih_pass2_prepare_apex_worker(void)
 	unsigned int i, nodes = 0;
 	int ret;
 
-	ret = kern_path("/apex", LOOKUP_DIRECTORY, &talih_pass2_apex_root);
+	ret = kern_path("/apex", LOOKUP_DIRECTORY, &path);
 	if (ret)
 		return ret;
-	if (talih_pass2_apex_root.dentry->d_sb->s_magic != TMPFS_MAGIC ||
-	    talih_pass2_apex_root.dentry != talih_pass2_apex_root.mnt->mnt_root)
-		return -EXDEV;
+	ret = path_equal(&path, &talih_pass2_apex_root) ? 0 : -EXDEV;
+	path_put(&path);
+	if (ret)
+		return ret;
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_apex_files); i++) {
 		struct inode *inode;
 
@@ -3235,6 +3261,8 @@ void talih_pass2_apex_mount_end(long result)
 {
 	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 
+	if (WARN_ON_ONCE(!worker))
+		return;
 	WRITE_ONCE(worker->mount_open, false);
 	path_put(&worker->mount_path);
 	if (worker->binding && !result) {
@@ -3275,6 +3303,11 @@ int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 	static const char options[] = "gid=3012";
 
 	if (!talih_pass2_service_window())
+		return 0;
+
+	if (task_pid_nr(current) == 1 && talih_pass2_apex_isolating &&
+	    flags == MS_PRIVATE && !dev_name && !type && !data &&
+	    path_equal(path, &talih_pass2_apex_root))
 		return 0;
 
 	/* 仅 PID 1 的 L98 回调可设置或消费此挂载点。 */

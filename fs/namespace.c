@@ -2308,6 +2308,48 @@ static int do_change_type(struct path *path, int ms_flags)
 	return err;
 }
 
+#ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+int talih_pass2_apex_make_private(const struct path *path)
+{
+	struct mount *mnt = real_mount(path->mnt);
+	struct mount *peer;
+	unsigned int peers = 0;
+	int ret;
+
+	if (task_pid_nr(current) != 1 || path->dentry != path->mnt->mnt_root ||
+	    path->dentry->d_sb->s_magic != TMPFS_MAGIC)
+		return -EPERM;
+	ret = security_sb_mount(NULL, path, NULL, MS_PRIVATE, NULL);
+	if (ret)
+		return ret;
+	if (!may_mount())
+		return -EPERM;
+
+	namespace_lock();
+	ret = -EXDEV;
+	if (!check_mnt(mnt) || IS_MNT_SLAVE(mnt) || !list_empty(&mnt->mnt_mounts) ||
+	    !list_empty(&mnt->mnt_slave_list))
+		goto out;
+	list_for_each_entry(peer, &mnt->mnt_share, mnt_share) {
+		if (!peer->mnt_ns || peer->mnt_ns == mnt->mnt_ns ||
+		    peer->mnt.mnt_sb != mnt->mnt.mnt_sb ||
+		    peer->mnt.mnt_root != mnt->mnt.mnt_root ||
+		    peer->mnt_mountpoint != mnt->mnt_mountpoint || ++peers > 8)
+			goto out;
+	}
+	/* 非递归：只将本 namespace 的 /apex 从同一 tmpfs 的 peer 组摘出。 */
+	lock_mount_hash();
+	change_mnt_propagation(mnt, MS_PRIVATE);
+	unlock_mount_hash();
+	ret = 0;
+out:
+	pr_info("TALIH_PASS2_DIAG: bootstrap /apex isolation=%d peers=%u shared=%d slave=%d\n",
+		ret, peers, !!IS_MNT_SHARED(mnt), !!IS_MNT_SLAVE(mnt));
+	namespace_unlock();
+	return ret;
+}
+#endif
+
 static bool has_locked_children(struct mount *mnt, struct dentry *dentry)
 {
 	struct mount *child;
