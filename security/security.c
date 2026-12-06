@@ -951,7 +951,8 @@ int security_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct inode *inode = file_inode(file);
 
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
-	    (talih_pass2_linker_scope() || talih_pass2_volatile_scope()))
+	    (talih_pass2_linker_scope() || (talih_pass2_volatile_scope() &&
+	     !talih_pass2_framework_ioctl(file, cmd))))
 		return -EPERM;
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
 	    talih_pass2_apexd_scope() &&
@@ -1045,6 +1046,8 @@ int security_file_open(struct file *file, const struct cred *cred)
 {
 	int ret;
 
+	if (!talih_pass2_core_file_open(file))
+		return -EPERM;
 	if (talih_pass2_volatile_scope() &&
 	    !talih_pass2_volatile_file(file, file->f_mode & FMODE_WRITE, true))
 		return -EPERM;

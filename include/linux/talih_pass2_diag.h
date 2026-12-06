@@ -18,6 +18,10 @@ bool talih_pass2_apex_ra_file(const struct file *file);
 int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count);
 void talih_pass2_note_policy_load(size_t size);
 bool talih_pass2_apexd_scope(void);
+bool talih_pass2_core_file_open(const struct file *file);
+bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd);
+void talih_pass2_note_framework_mgr(const struct file *file, unsigned int cmd,
+				   const char *name, int result);
 bool talih_pass2_volatile_scope(void);
 bool talih_pass2_volatile_dentry(const struct dentry *dentry);
 bool talih_pass2_volatile_inode(const struct inode *inode);
@@ -87,6 +91,21 @@ static inline int talih_pass2_apex_ra_store(dev_t dev, bool ro,
 }
 
 static inline void talih_pass2_note_policy_load(size_t size)
+{
+}
+
+static inline bool talih_pass2_core_file_open(const struct file *file)
+{
+	return true;
+}
+
+static inline bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd)
+{
+	return false;
+}
+
+static inline void talih_pass2_note_framework_mgr(const struct file *file, unsigned int cmd,
+						  const char *name, int result)
 {
 }
 

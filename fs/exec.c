@@ -68,6 +68,7 @@
 #include <linux/sizes.h>
 #endif
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+#include <linux/android/binder.h>
 #include <linux/completion.h>
 #include <linux/dm-ioctl.h>
 #include <linux/loop.h>
@@ -1837,6 +1838,7 @@ enum talih_pass2_followup_phase {
 	TALIH_PASS2_MAIN_EARLY,
 	TALIH_PASS2_IMPORTS,
 	TALIH_PASS2_INIT,
+	TALIH_PASS2_MANAGER_INIT,
 };
 
 enum talih_pass2_import {
@@ -1891,6 +1893,8 @@ static const struct talih_pass2_ram_mount {
 	  MS_NODEV | MS_NOEXEC | MS_NOSUID },
 	{ 296, "binder", "binder", "/dev/binderfs", "/dev", "stats=global" },
 	{ 300, "fusectl", "none", "/sys/fs/fuse/connections", "/sys/fs/fuse" },
+	{ 509, "bpf", "bpf", "/sys/fs/bpf", "/sys/fs", NULL,
+	  MS_NODEV | MS_NOEXEC | MS_NOSUID },
 };
 
 #define TALIH_PASS2_MAIN_RC "/system/etc/init/hw/init.rc"
@@ -2022,6 +2026,44 @@ static const struct talih_pass2_bssl_image {
 	{ "/vendor/bin/boringssl_self_test64", "/system/bin/linker64",
 	  "u:r:vendor_boringssl_self_test:s0", 11312, 0x367522ec },
 };
+enum talih_pass2_core_service {
+	TALIH_PASS2_LOGD,
+	TALIH_PASS2_LMKD,
+	TALIH_PASS2_MANAGER,
+};
+
+static const struct talih_pass2_core_image {
+	const char *name, *path, *rc, *interpreter, *domain;
+	u32 size, crc, rc_size, rc_crc;
+	u16 line;
+} talih_pass2_core_images[] = {
+	[TALIH_PASS2_LOGD] = {
+		"logd", "/system/bin/logd", "/system/etc/init/logd.rc",
+		"/system/bin/linker64", "u:r:logd:s0", 832848, 0x086e6462, 1253, 0x2cbd9fb3, 552,
+	},
+	[TALIH_PASS2_LMKD] = {
+		"lmkd", "/system/bin/lmkd", "/system/etc/init/lmkd.rc",
+		"/system/bin/linker64", "u:r:lmkd:s0", 153776, 0x30c19f43, 2745, 0x97925c79, 559,
+	},
+	[TALIH_PASS2_MANAGER] = {
+		"servicemanager", "/system/bin/servicemanager",
+		"/system/etc/init/servicemanager.rc", "/system/bin/bootstrap/linker64",
+		"u:r:servicemanager:s0",
+		120616, 0xf49b3ca3, 719, 0xef9b5956, 562,
+	},
+};
+
+static struct talih_pass2_core_state {
+	struct task_struct *task;
+	struct completion done;
+	int result;
+	bool enabled, committed;
+} talih_pass2_core_states[ARRAY_SIZE(talih_pass2_core_images)];
+static struct path talih_pass2_framework_binder, talih_pass2_service_kmsg;
+static DECLARE_COMPLETION(talih_pass2_core_park);
+static struct callback_head talih_pass2_manager_work;
+static void talih_pass2_manager_registered(struct callback_head *work);
+
 static const struct talih_pass2_ram_mount *talih_pass2_followup_mount;
 static struct path talih_pass2_mount_target, talih_pass2_restorecon_root;
 static bool talih_pass2_mount_used;
@@ -2267,7 +2309,8 @@ static int talih_pass2_prepare_ram_mount(const struct talih_pass2_ram_mount *ent
 		goto out;
 	if (target.mnt != parent.mnt || target.dentry->d_parent != parent.dentry ||
 	    (entry->line == 296 && parent.dentry->d_sb->s_magic != TMPFS_MAGIC) ||
-	    (entry->line == 300 && parent.dentry->d_sb->s_magic != SYSFS_MAGIC)) {
+	    ((entry->line == 300 || entry->line == 509) &&
+	     parent.dentry->d_sb->s_magic != SYSFS_MAGIC)) {
 		path_put(&target);
 		ret = -EXDEV;
 		goto out;
@@ -2622,6 +2665,66 @@ static int talih_pass2_check_import(unsigned long action, u32 line,
 	return -ECANCELED;
 }
 
+static int talih_pass2_check_core_descriptors(unsigned int i)
+{
+	static const char * const names[] = {
+		"/dev/socket/logd", "/dev/socket/logdr", "/dev/socket/logdw",
+		"/dev/ylog_buffer", "/dev/socket/lmkd",
+	};
+	struct path path;
+	unsigned int n;
+	int ret;
+
+	if (i == TALIH_PASS2_MANAGER)
+		return 0;
+	ret = kern_path("/dev/socket", LOOKUP_DIRECTORY, &path);
+	if (ret)
+		return ret;
+	ret = path.mnt == talih_pass2_service_kmsg.mnt &&
+	      path.dentry->d_parent == talih_pass2_service_kmsg.dentry->d_parent ? 0 : -EXDEV;
+	path_put(&path);
+	if (ret)
+		return ret;
+	for (n = i == TALIH_PASS2_LOGD ? 0 : 4; n < (i == TALIH_PASS2_LOGD ? 4 : 5); n++) {
+		ret = kern_path(names[n], 0, &path);
+		if (!ret) {
+			path_put(&path);
+			return -EEXIST;
+		}
+		if (ret != -ENOENT)
+			return ret;
+	}
+	return 0;
+}
+
+static int talih_pass2_prepare_core(u32 line, unsigned long begin, unsigned long end)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_core_images); i++) {
+		const struct talih_pass2_core_image *image = &talih_pass2_core_images[i];
+		struct talih_pass2_core_state *state = &talih_pass2_core_states[i];
+		int ret;
+
+		if (line != image->line)
+			continue;
+		if (end - begin != 48 || !talih_pass2_match_string(begin, "start") ||
+		    !talih_pass2_match_string(begin + 24, image->name) || READ_ONCE(state->enabled))
+			return -ECANCELED;
+		ret = talih_pass2_verify_rc(image->rc, image->rc_size, image->rc_crc);
+		if (!ret)
+			ret = talih_pass2_check_core_descriptors(i);
+		if (ret)
+			return ret;
+		init_completion(&state->done);
+		/* 向该次原生 start 的子任务发布已核对的服务窗口。 */
+		smp_store_release(&state->enabled, true);
+		return 0;
+	}
+	return talih_pass2_match_string(begin, "start") ? -ECANCELED :
+	       talih_pass2_prepare_followup(line);
+}
+
 static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 				      const unsigned long *command, unsigned long begin,
 				      unsigned long end, bool subcontext)
@@ -2643,10 +2746,12 @@ static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 		}
 	} else if (!subcontext && line > talih_pass2_phase_last &&
 		   ((phase == TALIH_PASS2_MAIN_EARLY && line >= 107 && line <= 128) ||
-		    (phase == TALIH_PASS2_INIT && line >= 145 && line <= 308)) &&
+		    (phase == TALIH_PASS2_INIT && line >= 145 && line <= 308) ||
+		    (phase == TALIH_PASS2_MANAGER_INIT && line >= 310 && line <= 562)) &&
 		   talih_pass2_match_string(action + 0x58, TALIH_PASS2_MAIN_RC)) {
 		id = line;
-		ret = talih_pass2_prepare_followup(id);
+		ret = phase == TALIH_PASS2_MANAGER_INIT ? talih_pass2_prepare_core(id, begin, end) :
+		      talih_pass2_prepare_followup(id);
 		if (!ret)
 			talih_pass2_phase_last = line;
 	}
@@ -2892,9 +2997,14 @@ static int talih_pass2_verify_binderfs(void)
 				ret = -EXDEV;
 			path_put(&alias);
 		}
-		if (!ret)
+		if (!ret) {
 			pr_info("TALIH_PASS2_DIAG: binderfs %s alias verified dev=%u:%u\n",
 				names[i], MAJOR(inode->i_rdev), MINOR(inode->i_rdev));
+			if (!i) {
+				talih_pass2_framework_binder = node;
+				path_get(&talih_pass2_framework_binder);
+			}
+		}
 		path_put(&node);
 		if (ret)
 			break;
@@ -2917,6 +3027,72 @@ static int talih_pass2_finish_bssl(unsigned int i)
 		return -ECHILD;
 	put_task_struct(task);
 	return 0;
+}
+
+static int talih_pass2_manager_prefix_ready(void)
+{
+	static const struct {
+		const char *name;
+		unsigned long magic;
+	} roots[] = {
+		{ "/mnt", TMPFS_MAGIC }, { "/dev/cpuset", CGROUP_SUPER_MAGIC },
+		{ "/sys", SYSFS_MAGIC },
+	};
+	struct path path;
+	struct inode *inode;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(roots); i++) {
+		ret = kern_path(roots[i].name, LOOKUP_DIRECTORY, &path);
+		if (ret)
+			return ret;
+		if (path.dentry != path.mnt->mnt_root ||
+		    path.dentry->d_sb->s_magic != roots[i].magic)
+			ret = -EXDEV;
+		path_put(&path);
+		if (ret)
+			return ret;
+	}
+	ret = kern_path("/sys/fs/pstore", LOOKUP_DIRECTORY, &path);
+	if (!ret) {
+		ret = path.dentry->d_sb->s_magic == SYSFS_MAGIC ? 0 : -EXDEV;
+		path_put(&path);
+	}
+	if (ret && ret != -ENOENT)
+		return ret;
+
+	ret = kern_path("/dev/kmsg", 0, &path);
+	if (ret)
+		return ret;
+	inode = d_inode(path.dentry);
+	if (!S_ISCHR(inode->i_mode) || inode->i_rdev != MKDEV(MEM_MAJOR, 11) ||
+	    inode->i_sb->s_magic != TMPFS_MAGIC) {
+		path_put(&path);
+		return -EXDEV;
+	}
+	talih_pass2_service_kmsg = path;
+	return 0;
+}
+
+static void talih_pass2_finish_core(unsigned int line, u32 tag)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_core_images); i++) {
+		struct talih_pass2_core_state *state = &talih_pass2_core_states[i];
+		int ret = tag ? -EIO : -ETIMEDOUT;
+
+		if (line != talih_pass2_core_images[i].line)
+			continue;
+		if (!tag && wait_for_completion_timeout(&state->done, 5 * HZ))
+			ret = READ_ONCE(state->result);
+		pr_info("TALIH_PASS2_DIAG: core service %s boundary=%d\n",
+			talih_pass2_core_images[i].name, ret);
+		if (ret || i == TALIH_PASS2_MANAGER)
+			talih_pass2_stop_service(ret);
+		return;
+	}
 }
 
 static void talih_pass2_followup_return(u32 tag)
@@ -2944,7 +3120,7 @@ static void talih_pass2_followup_return(u32 tag)
 		talih_pass2_followup_mount = NULL;
 		pr_info("TALIH_PASS2_DIAG: binder prefix mount %s gate=%d mounted=%d lookup=%d\n",
 			entry->type, talih_pass2_mount_used, mounted, ret);
-		if (line != 300 && (tag || !talih_pass2_mount_used || !mounted))
+		if (line != 300 && line != 509 && (tag || !talih_pass2_mount_used || !mounted))
 			talih_pass2_stop_service(-EIO);
 		if (line == 125)
 			talih_pass2_tmp_mounted = true;
@@ -2964,13 +3140,21 @@ static void talih_pass2_followup_return(u32 tag)
 	    !wait_for_completion_timeout(&talih_pass2_prng_exec, 3 * HZ))
 		talih_pass2_stop_service(-ETIMEDOUT);
 	/* 保留可选调优的真实错误，节点和别名则必须成功。 */
-	if (tag && line >= 295 && line != 300)
+	if (tag && ((line >= 295 && line <= 308 && line != 300) ||
+		    line >= TALIH_PASS2_CONNECT_SNAPUSERD))
 		talih_pass2_stop_service(-EIO);
 	if (line == 308) {
 		int ret = talih_pass2_verify_binderfs();
 
 		pr_info("TALIH_PASS2_DIAG: binderfs boundary=%d before services\n", ret);
-		talih_pass2_stop_service(ret);
+		if (!ret)
+			ret = talih_pass2_manager_prefix_ready();
+		pr_info("TALIH_PASS2_DIAG: framework init prerequisites=%d\n", ret);
+		if (ret)
+			talih_pass2_stop_service(ret);
+		talih_pass2_followup_phase = TALIH_PASS2_MANAGER_INIT;
+	} else if (talih_pass2_followup_phase == TALIH_PASS2_MANAGER_INIT) {
+		talih_pass2_finish_core(line, tag);
 	}
 	if (talih_pass2_followup_phase == TALIH_PASS2_MAIN_EARLY && line == 128) {
 		talih_pass2_followup_phase = TALIH_PASS2_IMPORTS;
@@ -3103,8 +3287,8 @@ static int talih_pass2_action_hit(struct uprobe_consumer *self,
 	probe = container_of(self, struct talih_pass2_probe, consumer);
 	if (task_pid_nr(current) != 1 || instruction_pointer(regs) != probe->pc)
 		panic("TALIH_PASS2_DIAG: unexpected init action probe hit");
-	if (talih_pass2_next_action >= TALIH_PASS2_FOLLOWUP_START + 256)
-		panic("TALIH_PASS2_DIAG: init action after BinderFS prefix");
+	if (talih_pass2_next_action >= TALIH_PASS2_FOLLOWUP_START + 448)
+		panic("TALIH_PASS2_DIAG: init action after framework prefix");
 
 	if (probe->offset == 0xe8870UL) {
 		if (talih_pass2_action_active)
@@ -4271,6 +4455,7 @@ static int talih_pass2_arm_second_stage(struct file *file)
 	init_task_work(&talih_pass2_branch_work, talih_pass2_check_native_branch);
 	init_task_work(&talih_pass2_queue_work, talih_pass2_report_action_queue);
 	init_task_work(&talih_pass2_shutdown_work, talih_pass2_block_native_shutdown);
+	init_task_work(&talih_pass2_manager_work, talih_pass2_manager_registered);
 	WRITE_ONCE(talih_pass2_second_mm, mm);
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_action_probes); i++) {
 		struct talih_pass2_probe *probe = &talih_pass2_action_probes[i];
@@ -4582,9 +4767,57 @@ static int talih_pass2_bssl_current(void)
 	return -1;
 }
 
+static bool talih_pass2_framework_task(void)
+{
+	return current == READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].task);
+}
+
+bool talih_pass2_core_file_open(const struct file *file)
+{
+	struct inode *inode = file_inode(file);
+	unsigned long magic = inode->i_sb->s_magic;
+	unsigned int line = READ_ONCE(talih_pass2_followup_line);
+	bool launcher = task_pid_nr(current) == 1;
+
+	if (launcher && line == 533 && (file->f_mode & FMODE_WRITE)) {
+		pr_info("TALIH_PASS2_DIAG: vibrator trigger write blocked\n");
+		return false;
+	}
+	if (line != 552 && line != 559 && line != 562)
+		return true;
+	if (!launcher && !strcmp(current->comm, "init")) {
+		rcu_read_lock();
+		launcher = task_tgid_nr(rcu_dereference(current->real_parent)) == 1;
+		rcu_read_unlock();
+	}
+	if (!launcher)
+		return true;
+	if (S_ISBLK(inode->i_mode))
+		return false;
+	if (S_ISCHR(inode->i_mode))
+		return line != 559 && (file->f_mode & FMODE_WRITE) &&
+		       path_equal(&file->f_path, &talih_pass2_service_kmsg);
+	if (!(file->f_mode & FMODE_WRITE))
+		return true;
+	if (!strcmp(file->f_path.dentry->d_name.name, "ylog_buffer"))
+		return false;
+	return magic == TMPFS_MAGIC || magic == PROC_SUPER_MAGIC || magic == CGROUP_SUPER_MAGIC;
+}
+
+bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd)
+{
+	if (!talih_pass2_framework_task() ||
+	    !READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].committed) ||
+	    !path_equal(&file->f_path, &talih_pass2_framework_binder))
+		return false;
+	return cmd == BINDER_VERSION || cmd == BINDER_SET_MAX_THREADS ||
+	       cmd == BINDER_SET_CONTEXT_MGR || cmd == BINDER_SET_CONTEXT_MGR_EXT;
+}
+
 bool talih_pass2_volatile_scope(void)
 {
-	return current == READ_ONCE(talih_pass2_prng_task) || talih_pass2_bssl_current() >= 0;
+	return current == READ_ONCE(talih_pass2_prng_task) || talih_pass2_bssl_current() >= 0 ||
+	       talih_pass2_framework_task();
 }
 
 bool talih_pass2_volatile_dentry(const struct dentry *dentry)
@@ -4607,6 +4840,9 @@ bool talih_pass2_volatile_file(const struct file *file, bool write, bool open)
 	struct inode *inode = file_inode(file);
 	unsigned long magic = inode->i_sb->s_magic;
 
+	if (talih_pass2_framework_task() &&
+	    path_equal(&file->f_path, &talih_pass2_framework_binder))
+		return true;
 	if (S_ISBLK(inode->i_mode))
 		return false;
 	if (S_ISCHR(inode->i_mode)) {
@@ -4717,12 +4953,41 @@ bool talih_pass2_apex_xml_file(const struct file *file)
 	return true;
 }
 
+static void talih_pass2_manager_registered(struct callback_head *work)
+{
+	struct talih_pass2_core_state *state = &talih_pass2_core_states[TALIH_PASS2_MANAGER];
+
+	WRITE_ONCE(state->result, 0);
+	complete(&state->done);
+	for (;;)
+		wait_for_completion(&talih_pass2_core_park);
+}
+
+void talih_pass2_note_framework_mgr(const struct file *file, unsigned int cmd,
+				   const char *name, int result)
+{
+	if (!talih_pass2_framework_ioctl(file, cmd) || !name || strcmp(name, "binder") ||
+	    !uid_eq(current_euid(), KUIDT_INIT(1000)))
+		return;
+	pr_info("TALIH_PASS2_DIAG: framework context manager pid=%d cmd=%#x result=%d\n",
+		task_pid_nr(current), cmd, result);
+	if (!result && task_work_add(current, &talih_pass2_manager_work, true))
+		talih_pass2_stop_service(-EIO);
+}
+
 void talih_pass2_note_apex_reap(struct task_struct *task, int status)
 {
 	unsigned int i;
 
 	if (task_pid_nr(current) != 1)
 		return;
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_core_states); i++) {
+		if (task != READ_ONCE(talih_pass2_core_states[i].task))
+			continue;
+		pr_emerg("TALIH_PASS2_DIAG: core service %s died before native reap, status=%#x\n",
+			 talih_pass2_core_images[i].name, status);
+		talih_pass2_stop_service(-ECHILD);
+	}
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_bssl_state); i++) {
 		struct talih_pass2_bssl_state *state = &talih_pass2_bssl_state[i];
 
@@ -5117,7 +5382,65 @@ enum talih_pass2_service {
 	TALIH_PASS2_EXEC_PRNG,
 	TALIH_PASS2_EXEC_BSSL32,
 	TALIH_PASS2_EXEC_BSSL64,
+	TALIH_PASS2_EXEC_CORE,
 };
+
+static int talih_pass2_try_core_exec(struct linux_binprm *bprm)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_core_images); i++) {
+		const struct talih_pass2_core_image *image = &talih_pass2_core_images[i];
+		struct talih_pass2_core_state *state = &talih_pass2_core_states[i];
+		void *contents = NULL;
+		loff_t size;
+		u32 crc;
+		int ret;
+
+		/* 与 PID 1 的原生 start 窗口发布配对。 */
+		if (!smp_load_acquire(&state->enabled) ||
+		    READ_ONCE(talih_pass2_followup_line) != image->line ||
+		    bprm->argc != 1 || strcmp(bprm->filename, image->path) ||
+		    !talih_pass2_match_argv(bprm, image->path, strlen(image->path) + 1) ||
+		    cmpxchg(&state->task, NULL, current))
+			continue;
+		get_task_struct(current);
+		if (!__mnt_is_readonly(bprm->file->f_path.mnt) ||
+		    file_inode(bprm->file)->i_sb->s_magic != 0xe0f5e1e2)
+			return -EXDEV;
+		ret = kernel_read_file(bprm->file, &contents, &size, SZ_1M, READING_UNKNOWN);
+		if (ret)
+			return ret;
+		crc = crc32_le(~0U, contents, size) ^ ~0U;
+		vfree(contents);
+		pr_info("TALIH_PASS2_DIAG: core ELF %s bytes=%lld crc32=%08x\n",
+			image->path, size, crc);
+		return size == image->size && crc == image->crc ? TALIH_PASS2_EXEC_CORE + i :
+		       -EBADMSG;
+	}
+	return 0;
+}
+
+static void talih_pass2_commit_core(unsigned int i, int ret)
+{
+	struct talih_pass2_core_state *state = &talih_pass2_core_states[i];
+	const struct talih_pass2_core_image *image = &talih_pass2_core_images[i];
+
+	if (ret >= 0)
+		ret = talih_pass2_check_service_context(current->mm, image->interpreter,
+						image->domain);
+	if (!ret) {
+		WRITE_ONCE(state->committed, true);
+		pr_info("TALIH_PASS2_DIAG: core service %s exec committed pid=%d\n",
+			image->name, task_pid_nr(current));
+		if (i == TALIH_PASS2_MANAGER)
+			return;
+	}
+	WRITE_ONCE(state->result, ret);
+	complete(&state->done);
+	for (;;)
+		wait_for_completion(&talih_pass2_core_park);
+}
 
 static void talih_pass2_verify_apexd(struct file *file)
 {
@@ -5250,10 +5573,13 @@ static int talih_pass2_check_service_exec(struct linux_binprm *bprm)
 	rcu_read_unlock();
 
 	if (child && current->mm && current->mm != talih_pass2_second_mm) {
-		int bssl = talih_pass2_try_bssl_exec(bprm);
+		int ret = talih_pass2_try_core_exec(bprm);
 
-		if (bssl)
-			return bssl;
+		if (ret)
+			return ret;
+		ret = talih_pass2_try_bssl_exec(bprm);
+		if (ret)
+			return ret;
 		/* 与 PID 1 固定的 RNG 路径发布配对。 */
 		if (smp_load_acquire(&talih_pass2_prng_enabled) &&
 		    !strcmp(bprm->filename, TALIH_PASS2_PRNG_PATH) && bprm->argc == 1 &&
@@ -5403,7 +5729,10 @@ static int exec_binprm(struct linux_binprm *bprm)
 
 	ret = search_binary_handler(bprm);
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
-	if (service_exec == TALIH_PASS2_EXEC_BSSL32 || service_exec == TALIH_PASS2_EXEC_BSSL64) {
+	if (service_exec >= TALIH_PASS2_EXEC_CORE) {
+		talih_pass2_commit_core(service_exec - TALIH_PASS2_EXEC_CORE, ret);
+	} else if (service_exec == TALIH_PASS2_EXEC_BSSL32 ||
+		   service_exec == TALIH_PASS2_EXEC_BSSL64) {
 		unsigned int i = service_exec - TALIH_PASS2_EXEC_BSSL32;
 		const struct talih_pass2_bssl_image *image = &talih_pass2_bssl_images[i];
 
