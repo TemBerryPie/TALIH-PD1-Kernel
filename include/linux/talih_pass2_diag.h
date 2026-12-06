@@ -18,6 +18,9 @@ bool talih_pass2_apex_ra_file(const struct file *file);
 int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count);
 void talih_pass2_note_policy_load(size_t size);
 bool talih_pass2_apexd_scope(void);
+bool talih_pass2_linker_scope(void);
+bool talih_pass2_linker_inode(const struct inode *inode);
+bool talih_pass2_linker_file(const struct file *file);
 bool talih_pass2_apexd_control(struct inode *inode);
 bool talih_pass2_apexd_entropy(struct file *file);
 bool talih_pass2_apexd_admin_check(void);
@@ -80,6 +83,21 @@ static inline int talih_pass2_apex_ra_store(dev_t dev, bool ro,
 
 static inline void talih_pass2_note_policy_load(size_t size)
 {
+}
+
+static inline bool talih_pass2_linker_scope(void)
+{
+	return false;
+}
+
+static inline bool talih_pass2_linker_inode(const struct inode *inode)
+{
+	return false;
+}
+
+static inline bool talih_pass2_linker_file(const struct file *file)
+{
+	return false;
 }
 
 static inline bool talih_pass2_apexd_scope(void)

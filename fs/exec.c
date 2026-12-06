@@ -1885,6 +1885,13 @@ static bool talih_pass2_apex_xml_ok;
 static bool talih_pass2_apex_reaped;
 static struct path talih_pass2_apex_xml_output;
 static const char talih_pass2_apex_xml_path[] = "/apex/apex-info-list.xml";
+static bool talih_pass2_linker_enabled;
+static bool talih_pass2_linker_committed;
+static bool talih_pass2_linker_reaped;
+static int talih_pass2_linker_exit;
+static struct task_struct *talih_pass2_linker_task;
+static struct path talih_pass2_linker_root, talih_pass2_linker_exe;
+#define TALIH_PASS2_LINKERCONFIG "/apex/com.android.runtime/bin/linkerconfig"
 static bool talih_pass2_apex_isolating;
 static struct path talih_pass2_apex_paths[ARRAY_SIZE(talih_pass2_apex_files)];
 static dev_t talih_pass2_cold_loops[64];
@@ -2020,6 +2027,40 @@ static int talih_pass2_prepare_apex_root(void)
 	return ret;
 }
 
+static int talih_pass2_prepare_linker(void)
+{
+	struct path dev;
+	struct inode *inode;
+	int ret;
+
+	ret = kern_path("/linkerconfig", LOOKUP_DIRECTORY, &talih_pass2_linker_root);
+	if (ret)
+		return ret;
+	ret = kern_path("/dev", LOOKUP_DIRECTORY, &dev);
+	if (ret)
+		goto out_root;
+	inode = d_inode(talih_pass2_linker_root.dentry);
+	if (inode->i_sb->s_magic != TMPFS_MAGIC || inode->i_sb == dev.dentry->d_sb ||
+	    talih_pass2_linker_root.dentry != talih_pass2_linker_root.mnt->mnt_root ||
+	    talih_pass2_linker_root.dentry->d_parent != inode->i_sb->s_root ||
+	    strcmp(talih_pass2_linker_root.dentry->d_name.name, "bootstrap"))
+		ret = -EXDEV;
+	path_put(&dev);
+	if (!ret)
+		ret = kern_path(TALIH_PASS2_LINKERCONFIG, LOOKUP_FOLLOW, &talih_pass2_linker_exe);
+	if (!ret) {
+		inode = d_inode(talih_pass2_linker_exe.dentry);
+		if (inode->i_sb->s_magic == EXT4_SUPER_MAGIC && S_ISREG(inode->i_mode) &&
+		    __mnt_is_readonly(talih_pass2_linker_exe.mnt))
+			return 0;
+		path_put(&talih_pass2_linker_exe);
+		ret = -EXDEV;
+	}
+out_root:
+	path_put(&talih_pass2_linker_root);
+	return ret;
+}
+
 static void talih_pass2_check_action(struct callback_head *work)
 {
 	unsigned long subcontext, command[5], functor[2], invoke, begin, end;
@@ -2076,10 +2117,14 @@ static void talih_pass2_check_action(struct callback_head *work)
 			/* 只在 L98 实际挂载验收后，才向下一服务发布准入。 */
 			smp_store_release(&talih_pass2_apexd_enabled, true);
 		} else if (entry->line == 104) {
-			bool reaped = READ_ONCE(talih_pass2_apex_reaped);
+			int ret = READ_ONCE(talih_pass2_apex_reaped) ?
+				  talih_pass2_prepare_linker() : -EIO;
 
-			pr_info("TALIH_PASS2_DIAG: before L104; apexd reaped=%d\n", reaped);
-			talih_pass2_stop_service(reaped ? 0 : -EIO);
+			pr_info("TALIH_PASS2_DIAG: L104 linkerconfig prerequisites=%d\n", ret);
+			if (ret)
+				talih_pass2_stop_service(ret);
+			/* 与 fork 后子进程的 exec 准入读取配对。 */
+			smp_store_release(&talih_pass2_linker_enabled, true);
 		}
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s admitted\n",
 			entry->line, entry->args[0]);
@@ -2139,6 +2184,44 @@ static void __noreturn talih_pass2_stop_service(int status)
 	talih_pass2_stop(status);
 }
 
+static int talih_pass2_verify_linker_config(void)
+{
+	const size_t limit = SZ_256K;
+	struct file *file;
+	loff_t pos = 0;
+	ssize_t n;
+	char *buf;
+	int ret = -EBADMSG;
+
+	if (!READ_ONCE(talih_pass2_linker_committed) || !READ_ONCE(talih_pass2_linker_reaped) ||
+	    READ_ONCE(talih_pass2_linker_exit))
+		return -ECHILD;
+	file = filp_open("/linkerconfig/ld.config.txt", O_RDONLY | O_NOFOLLOW, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	if (file->f_path.mnt != talih_pass2_linker_root.mnt ||
+	    file->f_path.dentry->d_parent != talih_pass2_linker_root.dentry ||
+	    !S_ISREG(file_inode(file)->i_mode))
+		goto out;
+	buf = kvmalloc(limit + 1, GFP_KERNEL);
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	n = kernel_read(file, buf, limit, &pos);
+	if (n > 1 && n < limit && n == i_size_read(file_inode(file))) {
+		buf[n] = '\0';
+		if (strstr(buf, "[system]") && strstr(buf, "namespace.default.")) {
+			pr_info("TALIH_PASS2_DIAG: bootstrap linkerconfig verified bytes=%zd\n", n);
+			ret = 0;
+		}
+	}
+	kvfree(buf);
+out:
+	fput(file);
+	return ret;
+}
+
 static void talih_pass2_action_return(struct callback_head *work)
 {
 	unsigned long result = untagged_addr(talih_pass2_result);
@@ -2165,6 +2248,12 @@ static void talih_pass2_action_return(struct callback_head *work)
 		entry = &talih_pass2_early_init[step - ARRAY_SIZE(talih_pass2_builtins)];
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s returned, result=%u\n",
 			entry->line, entry->args[0], tag);
+		if (entry->line == 104) {
+			int ret = tag ? -EIO : talih_pass2_verify_linker_config();
+
+			pr_info("TALIH_PASS2_DIAG: L104 linkerconfig boundary=%d\n", ret);
+			talih_pass2_stop_service(ret);
+		}
 		talih_pass2_rc_errors += tag;
 		if (tag && entry->line != 17 && entry->line != 39 && entry->line != 98)
 			talih_pass2_stop_service(-ECANCELED);
@@ -3422,7 +3511,7 @@ int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 }
 
 static int talih_pass2_check_service_context(struct mm_struct *mm,
-					    const char *domain)
+					    const char *interpreter, const char *domain)
 {
 	unsigned long pc = instruction_pointer(current_pt_regs());
 	struct vm_area_struct *vma;
@@ -3435,7 +3524,7 @@ static int talih_pass2_check_service_context(struct mm_struct *mm,
 
 	if (!mm || mm == talih_pass2_second_mm)
 		return -EXDEV;
-	ret = kern_path("/system/bin/bootstrap/linker64", LOOKUP_FOLLOW, &linker);
+	ret = kern_path(interpreter, LOOKUP_FOLLOW, &linker);
 	if (ret)
 		return ret;
 	down_read(&mm->mmap_sem);
@@ -3466,7 +3555,8 @@ static int talih_pass2_arm_ueventd(struct file *file)
 
 	if (!file || file_inode(file) != talih_pass2_init_inode)
 		return -EXDEV;
-	ret = talih_pass2_check_service_context(mm, "u:r:ueventd:s0");
+	ret = talih_pass2_check_service_context(mm, "/system/bin/bootstrap/linker64",
+					       "u:r:ueventd:s0");
 	if (ret)
 		return ret;
 
@@ -3488,6 +3578,25 @@ static int talih_pass2_arm_ueventd(struct file *file)
 	WRITE_ONCE(talih_pass2_ueventd_phase, 1);
 	pr_info("TALIH_PASS2_DIAG: ueventd exec committed; bootstrap linker, domain and probes verified\n");
 	return 0;
+}
+
+bool talih_pass2_linker_scope(void)
+{
+	struct task_struct *task = READ_ONCE(talih_pass2_linker_task);
+
+	return task && same_thread_group(current, task);
+}
+
+bool talih_pass2_linker_inode(const struct inode *inode)
+{
+	return inode->i_sb == talih_pass2_linker_root.dentry->d_sb;
+}
+
+bool talih_pass2_linker_file(const struct file *file)
+{
+	return file->f_path.mnt == talih_pass2_linker_root.mnt &&
+	       is_subdir(file->f_path.dentry, talih_pass2_linker_root.dentry) &&
+	       S_ISREG(file_inode(file)->i_mode);
 }
 
 bool talih_pass2_apexd_scope(void)
@@ -3562,7 +3671,16 @@ bool talih_pass2_apex_xml_file(const struct file *file)
 
 void talih_pass2_note_apex_reap(struct task_struct *task, int status)
 {
-	if (task_pid_nr(current) != 1 || task != READ_ONCE(talih_pass2_apexd_task))
+	if (task_pid_nr(current) != 1)
+		return;
+	if (task == READ_ONCE(talih_pass2_linker_task)) {
+		WRITE_ONCE(talih_pass2_linker_exit, status);
+		WRITE_ONCE(talih_pass2_linker_reaped, true);
+		pr_info("TALIH_PASS2_DIAG: PID 1 reaped linkerconfig pid=%d status=%#x\n",
+			task_pid_nr(task), status);
+		return;
+	}
+	if (task != READ_ONCE(talih_pass2_apexd_task))
 		return;
 	pr_info("TALIH_PASS2_DIAG: PID 1 reaped apexd-bootstrap pid=%d status=%#x\n",
 		task_pid_nr(task), status);
@@ -3872,7 +3990,8 @@ static int talih_pass2_arm_apexd(struct file *file)
 
 	if (!file)
 		return -EINVAL;
-	ret = talih_pass2_check_service_context(mm, "u:r:apexd:s0");
+	ret = talih_pass2_check_service_context(mm, "/system/bin/bootstrap/linker64",
+					       "u:r:apexd:s0");
 	if (ret)
 		return ret;
 	mmgrab(mm);
@@ -3933,6 +4052,7 @@ static bool talih_pass2_match_args(struct linux_binprm *bprm,
 enum talih_pass2_service {
 	TALIH_PASS2_EXEC_UEVENTD = 1,
 	TALIH_PASS2_EXEC_APEXD,
+	TALIH_PASS2_EXEC_LINKERCONFIG,
 };
 
 static void talih_pass2_verify_apexd(struct file *file)
@@ -3955,9 +4075,28 @@ static void talih_pass2_verify_apexd(struct file *file)
 		talih_pass2_park_apexd(-EBADMSG);
 }
 
+static int talih_pass2_verify_linker_elf(struct file *file)
+{
+	void *image = NULL;
+	loff_t size;
+	u32 crc;
+	int ret;
+
+	if (!path_equal(&file->f_path, &talih_pass2_linker_exe))
+		return -EXDEV;
+	ret = kernel_read_file(file, &image, &size, SZ_512K, READING_UNKNOWN);
+	if (ret)
+		return ret;
+	crc = crc32_le(~0U, image, size) ^ ~0U;
+	vfree(image);
+	pr_info("TALIH_PASS2_DIAG: runtime linkerconfig ELF bytes=%lld crc32=%08x\n", size, crc);
+	return size == 340008 && crc == 0x3d777e15 ? 0 : -EBADMSG;
+}
+
 static int talih_pass2_check_service_exec(struct linux_binprm *bprm)
 {
 	static const char ueventd[] = "/system/bin/ueventd";
+	static const char linker[] = TALIH_PASS2_LINKERCONFIG "\0--target\0/linkerconfig";
 	static const char apexd[] = "/system/bin/apexd\0--bootstrap";
 	bool child;
 
@@ -3969,6 +4108,19 @@ static int talih_pass2_check_service_exec(struct linux_binprm *bprm)
 	rcu_read_unlock();
 
 	if (child && current->mm && current->mm != talih_pass2_second_mm) {
+		/* 与 PID 1 在 L104 核准的路径和参数发布配对。 */
+		if (smp_load_acquire(&talih_pass2_linker_enabled) &&
+		    !strcmp(bprm->filename, TALIH_PASS2_LINKERCONFIG) && bprm->argc == 3 &&
+		    talih_pass2_match_argv(bprm, linker, sizeof(linker)) &&
+		    !cmpxchg(&talih_pass2_linker_task, NULL, current)) {
+			int ret;
+
+			get_task_struct(current);
+			ret = talih_pass2_verify_linker_elf(bprm->file);
+			if (ret)
+				return ret;
+			return TALIH_PASS2_EXEC_LINKERCONFIG;
+		}
 		/* 与 PID 1 核准 L103 的发布配对。 */
 		if (smp_load_acquire(&talih_pass2_apexd_enabled) &&
 		    !strcmp(bprm->filename, "/system/bin/apexd") && bprm->argc == 2 &&
@@ -4092,7 +4244,20 @@ static int exec_binprm(struct linux_binprm *bprm)
 
 	ret = search_binary_handler(bprm);
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
-	if (service_exec == TALIH_PASS2_EXEC_APEXD) {
+	if (service_exec == TALIH_PASS2_EXEC_LINKERCONFIG) {
+		if (ret >= 0) {
+			ret = talih_pass2_check_service_context(current->mm,
+							"/apex/com.android.runtime/bin/linker64",
+							"u:r:linkerconfig:s0");
+			if (ret) {
+				pr_info("TALIH_PASS2_DIAG: linkerconfig context rejected: %d\n",
+					ret);
+				do_exit(127 << 8);
+			}
+			WRITE_ONCE(talih_pass2_linker_committed, true);
+			pr_info("TALIH_PASS2_DIAG: runtime linkerconfig exec committed\n");
+		}
+	} else if (service_exec == TALIH_PASS2_EXEC_APEXD) {
 		if (ret >= 0)
 			ret = talih_pass2_arm_apexd(bprm->file);
 		if (ret < 0) {

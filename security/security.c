@@ -28,6 +28,7 @@
 #include <linux/personality.h>
 #include <linux/backing-dev.h>
 #include <linux/string.h>
+#include <linux/magic.h>
 #include <linux/talih_pass2_diag.h>
 #include <net/flow.h>
 
@@ -278,8 +279,8 @@ int security_capset(struct cred *new, const struct cred *old,
 int security_capable(const struct cred *cred, struct user_namespace *ns,
 		     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope() &&
-	    !talih_pass2_apexd_admin_check())
+	if (cap == CAP_SYS_ADMIN && (talih_pass2_linker_scope() ||
+	    (talih_pass2_apexd_scope() && !talih_pass2_apexd_admin_check())))
 		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_AUDIT);
 }
@@ -287,8 +288,8 @@ int security_capable(const struct cred *cred, struct user_namespace *ns,
 int security_capable_noaudit(const struct cred *cred, struct user_namespace *ns,
 			     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && talih_pass2_apexd_scope() &&
-	    !talih_pass2_apexd_admin_check())
+	if (cap == CAP_SYS_ADMIN && (talih_pass2_linker_scope() ||
+	    (talih_pass2_apexd_scope() && !talih_pass2_apexd_admin_check())))
 		return -EPERM;
 	return call_int_hook(capable, 0, cred, ns, cap, SECURITY_CAP_NOAUDIT);
 }
@@ -409,7 +410,7 @@ int security_sb_mount(const char *dev_name, const struct path *path,
 
 int security_sb_umount(struct vfsmount *mnt, int flags)
 {
-	if (talih_pass2_apexd_scope())
+	if (talih_pass2_apexd_scope() || talih_pass2_linker_scope())
 		return -EPERM;
 	return call_int_hook(sb_umount, 0, mnt, flags);
 }
@@ -712,6 +713,8 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 
 int security_inode_permission(struct inode *inode, int mask)
 {
+	if ((mask & MAY_WRITE) && talih_pass2_linker_scope() && !talih_pass2_linker_inode(inode))
+		return -EROFS;
 	if ((mask & MAY_WRITE) && talih_pass2_apexd_scope() &&
 	    !talih_pass2_apexd_control(inode) && !talih_pass2_apex_tmpfs(inode) &&
 	    !talih_pass2_apex_ra_inode(inode))
@@ -885,6 +888,11 @@ int security_file_permission(struct file *file, int mask)
 {
 	int ret;
 
+	if ((mask & MAY_WRITE) && talih_pass2_linker_scope() &&
+	    file_inode(file)->i_sb->s_magic != PIPEFS_MAGIC &&
+	    file_inode(file)->i_sb->s_magic != DEVPTS_SUPER_MAGIC &&
+	    !talih_pass2_linker_file(file))
+		return -EROFS;
 	if ((mask & MAY_WRITE) && S_ISBLK(file_inode(file)->i_mode) &&
 	    talih_pass2_apexd_scope())
 		return -EROFS;
@@ -912,6 +920,8 @@ int security_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct inode *inode = file_inode(file);
 
+	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) && talih_pass2_linker_scope())
+		return -EPERM;
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
 	    talih_pass2_apexd_scope() &&
 	    (!talih_pass2_apexd_control(inode) || !talih_pass2_apex_ioctl(inode, cmd, arg)))
@@ -1004,6 +1014,14 @@ int security_file_open(struct file *file, const struct cred *cred)
 {
 	int ret;
 
+	if (talih_pass2_linker_scope()) {
+		umode_t mode = file_inode(file)->i_mode;
+
+		if (S_ISBLK(mode) || S_ISCHR(mode) ||
+		    ((file->f_mode & FMODE_WRITE) && !talih_pass2_linker_file(file)))
+			return -EPERM;
+	}
+
 	if (talih_pass2_apexd_scope()) {
 		umode_t mode = file_inode(file)->i_mode;
 
@@ -1024,7 +1042,8 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 int security_task_alloc(struct task_struct *task, unsigned long clone_flags)
 {
-	if (!(clone_flags & CLONE_THREAD) && talih_pass2_apexd_scope())
+	if (talih_pass2_linker_scope() ||
+	    (!(clone_flags & CLONE_THREAD) && talih_pass2_apexd_scope()))
 		return -EPERM;
 	return call_int_hook(task_alloc, 0, task, clone_flags);
 }
