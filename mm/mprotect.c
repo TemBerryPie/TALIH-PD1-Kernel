@@ -19,6 +19,7 @@
 #include <linux/mempolicy.h>
 #include <linux/personality.h>
 #include <linux/syscalls.h>
+#include <linux/talih_pass2_diag.h>
 #include <linux/swap.h>
 #include <linux/swapops.h>
 #include <linux/mmu_notifier.h>
@@ -601,7 +602,11 @@ out:
 SYSCALL_DEFINE3(mprotect, unsigned long, start, size_t, len,
 		unsigned long, prot)
 {
-	return do_mprotect_pkey(start, len, prot, -1);
+	int ret = do_mprotect_pkey(start, len, prot, -1);
+
+	if (ret < 0)
+		talih_pass2_note_getcon_vm("mprotect", len, prot, 0, ret);
+	return ret;
 }
 
 #ifdef CONFIG_ARCH_HAS_PKEYS

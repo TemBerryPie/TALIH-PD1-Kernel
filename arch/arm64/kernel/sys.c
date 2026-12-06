@@ -25,16 +25,22 @@
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/syscalls.h>
+#include <linux/talih_pass2_diag.h>
 #include <asm/cpufeature.h>
 
 asmlinkage long sys_mmap(unsigned long addr, unsigned long len,
 			 unsigned long prot, unsigned long flags,
 			 unsigned long fd, off_t off)
 {
+	long ret;
+
 	if (offset_in_page(off) != 0)
 		return -EINVAL;
 
-	return sys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
+	ret = sys_mmap_pgoff(addr, len, prot, flags, fd, off >> PAGE_SHIFT);
+	if (ret < 0)
+		talih_pass2_note_getcon_vm("mmap", len, prot, flags, ret);
+	return ret;
 }
 
 SYSCALL_DEFINE1(arm64_personality, unsigned int, personality)

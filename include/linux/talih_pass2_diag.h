@@ -22,6 +22,8 @@ bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_getcon_open(const char *name, int flags, int result);
 void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,
 				size_t count, ssize_t result);
+void talih_pass2_note_getcon_vm(const char *name, unsigned long len,
+			      unsigned long prot, unsigned long flags, long result);
 bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd);
 void talih_pass2_note_framework_mgr(const struct file *file, unsigned int cmd,
 				   const char *name, int result);
@@ -103,6 +105,11 @@ static inline void talih_pass2_note_getcon_open(const char *name, int flags, int
 
 static inline void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,
 					       size_t count, ssize_t result)
+{
+}
+
+static inline void talih_pass2_note_getcon_vm(const char *name, unsigned long len,
+					      unsigned long prot, unsigned long flags, long result)
 {
 }
 
