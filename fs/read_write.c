@@ -20,6 +20,7 @@
 #include <linux/compat.h>
 #include <linux/mount.h>
 #include <linux/fs.h>
+#include <linux/talih_pass2_diag.h>
 #include "internal.h"
 
 #include <linux/uaccess.h>
@@ -579,6 +580,7 @@ SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
 	if (f.file) {
 		loff_t pos = file_pos_read(f.file);
 		ret = vfs_read(f.file, buf, count, &pos);
+		talih_pass2_note_getcon_read(f.file, fd, count, ret);
 		if (ret >= 0)
 			file_pos_write(f.file, pos);
 		fdput_pos(f);

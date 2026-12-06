@@ -4846,6 +4846,45 @@ static bool talih_pass2_framework_task(void)
 	return current == READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].task);
 }
 
+static unsigned int talih_pass2_getcon_line(void)
+{
+	unsigned int line = READ_ONCE(talih_pass2_followup_line);
+
+	if (task_pid_nr(current) != 1 || current->mm != READ_ONCE(talih_pass2_second_mm))
+		return 0;
+	if (line == TALIH_PASS2_PRNG || line == TALIH_PASS2_BSSL32 ||
+	    line == TALIH_PASS2_BSSL64 || line == 552 || line == 559 || line == 562)
+		return line;
+	return 0;
+}
+
+void talih_pass2_note_getcon_open(const char *name, int flags, int result)
+{
+	unsigned int line = talih_pass2_getcon_line();
+
+	if (!line || (strcmp(name, "/proc/thread-self/attr/current") &&
+		      strcmp(name, "/proc/self/task/1/attr/current") &&
+		      strcmp(name, "/proc/self/attr/current") &&
+		      strcmp(name, "/proc/1/attr/current")))
+		return;
+	pr_info("TALIH_PASS2_DIAG: getcon open line=%u path=%s flags=%#x result=%d\n",
+		line, name, flags, result);
+}
+
+void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,
+				size_t count, ssize_t result)
+{
+	unsigned int line = talih_pass2_getcon_line();
+	const struct dentry *dentry = file->f_path.dentry;
+
+	/* 只记录实际读的长度和返回值，不转储上下文或用户缓冲区。 */
+	if (!line || dentry->d_sb->s_magic != PROC_SUPER_MAGIC ||
+	    strcmp(dentry->d_name.name, "current") || strcmp(dentry->d_parent->d_name.name, "attr"))
+		return;
+	pr_info("TALIH_PASS2_DIAG: getcon read line=%u fd=%u count=%zu result=%zd\n",
+		line, fd, count, result);
+}
+
 bool talih_pass2_core_file_open(const struct file *file)
 {
 	struct inode *inode = file_inode(file);

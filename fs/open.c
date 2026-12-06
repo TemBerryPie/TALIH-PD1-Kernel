@@ -31,6 +31,7 @@
 #include <linux/ima.h>
 #include <linux/dnotify.h>
 #include <linux/compat.h>
+#include <linux/talih_pass2_diag.h>
 
 #include "internal.h"
 #ifdef CONFIG_KSU_MANUAL_HOOK
@@ -1104,6 +1105,7 @@ long do_sys_open(int dfd, const char __user *filename, int flags, umode_t mode)
 			fd_install(fd, f);
 		}
 	}
+	talih_pass2_note_getcon_open(tmp->name, flags, fd);
 	putname(tmp);
 	return fd;
 }
