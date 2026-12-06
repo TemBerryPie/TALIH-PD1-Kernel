@@ -1748,7 +1748,11 @@ static bool talih_pass2_selinux_entered;
 /* 文件偏移与 VA 一致；这些布局由供体 init 的长度和 CRC 约束。 */
 #define TALIH_PASS2_CGROUP_VTABLE	0x3590c0UL
 #define TALIH_PASS2_CGROUP_THUNK		0x111b20UL
+#define TALIH_PASS2_ACTION_LOCAL_RET	0xe77fcUL
+#define TALIH_PASS2_ACTION_RESULT	0xe89dcUL
 #define TALIH_PASS2_ACTION_CALL_RET	0xe87a8UL
+#define TALIH_PASS2_ACTION_FRAME_SIZE	0xe0UL
+#define TALIH_PASS2_ACTION_RESULT_SLOT	0x20UL
 
 static const struct {
 	unsigned long offset;
@@ -1907,8 +1911,12 @@ static unsigned int talih_pass2_rc_errors;
 static bool talih_pass2_action_active;
 static unsigned long talih_pass2_action;
 static unsigned long talih_pass2_command;
+static unsigned long talih_pass2_action_sp;
 static unsigned long talih_pass2_result;
+static u32 talih_pass2_followup_tag;
+static bool talih_pass2_followup_result_seen;
 static struct callback_head talih_pass2_check_work;
+static struct callback_head talih_pass2_result_work;
 static struct callback_head talih_pass2_return_work;
 
 static struct inode *talih_pass2_init_inode;
@@ -2605,8 +2613,8 @@ static int talih_pass2_check_import(unsigned long action, u32 line,
 		ret = talih_pass2_prepare_import(i, line, begin, end, id);
 		if (!ret) {
 			talih_pass2_import_last[i] = line;
-			pr_info("TALIH_PASS2_DIAG: native import %s:%u admitted\n",
-				profile->path, line);
+			pr_info("TALIH_PASS2_DIAG: native import %s:%u admitted subcontext=%d\n",
+				profile->path, line, subcontext);
 		}
 		return ret;
 	}
@@ -2962,22 +2970,37 @@ static void talih_pass2_followup_return(u32 tag)
 	talih_pass2_followup_line = 0;
 }
 
-static void talih_pass2_action_return(struct callback_head *work)
+static u32 talih_pass2_action_tag(void)
 {
 	unsigned long result = untagged_addr(talih_pass2_result);
+	u32 tag;
+
+	if (!result || result > TASK_SIZE - 0x24 ||
+	    !talih_pass2_read_user(result + 0x20, &tag, sizeof(tag)) || tag > 1) {
+		pr_emerg("TALIH_PASS2_DIAG: init action %u result invalid\n",
+			 talih_pass2_next_action);
+		talih_pass2_stop(-EFAULT);
+	}
+	return tag;
+}
+
+static void talih_pass2_capture_followup_result(struct callback_head *work)
+{
+	/* 在 ExecuteCommand 析构 Result 前取值，等原生返回后才关门。 */
+	talih_pass2_followup_tag = talih_pass2_action_tag();
+	talih_pass2_followup_result_seen = true;
+}
+
+static void talih_pass2_action_return(struct callback_head *work)
+{
 	unsigned int step = talih_pass2_next_action;
 	u32 tag;
 
-	/* 公共返回点的原指令会覆盖 x19；取断点保存的 Result 地址。 */
-	if (!result || result > TASK_SIZE - 0x24 ||
-	    !talih_pass2_read_user(result + 0x20, &tag, sizeof(tag)) || tag > 1) {
-		pr_emerg("TALIH_PASS2_DIAG: init action %u result invalid\n", step);
-		talih_pass2_stop(-EFAULT);
-	}
-
 	if (step >= TALIH_PASS2_FOLLOWUP_START) {
-		talih_pass2_followup_return(tag);
+		talih_pass2_followup_return(talih_pass2_followup_tag);
+		talih_pass2_followup_result_seen = false;
 	} else if (step < ARRAY_SIZE(talih_pass2_builtins)) {
+		tag = talih_pass2_action_tag();
 		pr_info("TALIH_PASS2_DIAG: builtin %s returned, result=%u\n",
 			talih_pass2_builtins[step].name, tag);
 		if (tag) {
@@ -2988,6 +3011,7 @@ static void talih_pass2_action_return(struct callback_head *work)
 		const struct talih_pass2_rc_command *entry;
 
 		entry = &talih_pass2_early_init[step - ARRAY_SIZE(talih_pass2_builtins)];
+		tag = talih_pass2_action_tag();
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s returned, result=%u\n",
 			entry->line, entry->args[0], tag);
 		if (entry->line == 104) {
@@ -3076,12 +3100,37 @@ static int talih_pass2_action_hit(struct uprobe_consumer *self,
 			panic("TALIH_PASS2_DIAG: unexpected init action caller");
 		talih_pass2_action = regs->regs[0];
 		talih_pass2_command = regs->regs[1];
+		talih_pass2_action_sp = user_stack_pointer(regs);
 		work = &talih_pass2_check_work;
-	} else {
+	} else if (probe->offset == TALIH_PASS2_ACTION_LOCAL_RET) {
 		if (!talih_pass2_action_active || regs->regs[30] != probe->pc)
 			panic("TALIH_PASS2_DIAG: unverified builtin return blocked");
+		if (talih_pass2_next_action >= TALIH_PASS2_FOLLOWUP_START)
+			return 0;
+		/* 保留 L104 及其前缀已验证的本地返回路径。 */
 		talih_pass2_result = regs->regs[19];
 		work = &talih_pass2_return_work;
+	} else {
+		unsigned long sp = user_stack_pointer(regs);
+
+		if (!talih_pass2_followup_line)
+			return 0;
+		if (!talih_pass2_action_active)
+			panic("TALIH_PASS2_DIAG: unverified command completion blocked");
+		if (probe->offset == TALIH_PASS2_ACTION_RESULT) {
+			if (talih_pass2_followup_result_seen ||
+			    sp + TALIH_PASS2_ACTION_FRAME_SIZE != talih_pass2_action_sp ||
+			    regs->regs[19] != talih_pass2_command ||
+			    regs->regs[20] != talih_pass2_action)
+				panic("TALIH_PASS2_DIAG: unexpected command result frame");
+			talih_pass2_result = sp + TALIH_PASS2_ACTION_RESULT_SLOT;
+			work = &talih_pass2_result_work;
+		} else {
+			if (!talih_pass2_followup_result_seen || sp != talih_pass2_action_sp ||
+			    regs->regs[19] != talih_pass2_command || regs->regs[30] != probe->pc)
+				panic("TALIH_PASS2_DIAG: unexpected command return frame");
+			work = &talih_pass2_return_work;
+		}
 	}
 
 	/* 在持锁回调之外、返回用户态之前检查命令或重启。 */
@@ -3270,8 +3319,22 @@ static struct talih_pass2_probe talih_pass2_action_probes[] = {
 			.filter = talih_pass2_second_filter,
 		},
 	}, {
-		.offset = 0xe77fcUL,
+		.offset = TALIH_PASS2_ACTION_LOCAL_RET,
 		.insn = 0xf94003f3U,
+		.consumer = {
+			.handler = talih_pass2_action_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_ACTION_RESULT,
+		.insn = 0x9409b2d9U,
+		.consumer = {
+			.handler = talih_pass2_action_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_ACTION_CALL_RET,
+		.insn = 0xf9401ff4U,
 		.consumer = {
 			.handler = talih_pass2_action_hit,
 			.filter = talih_pass2_second_filter,
@@ -4190,6 +4253,7 @@ static int talih_pass2_arm_second_stage(struct file *file)
 	inode = file_inode(file);
 	talih_pass2_init_inode = inode;
 	init_task_work(&talih_pass2_check_work, talih_pass2_check_action);
+	init_task_work(&talih_pass2_result_work, talih_pass2_capture_followup_result);
 	init_task_work(&talih_pass2_return_work, talih_pass2_action_return);
 	init_task_work(&talih_pass2_branch_work, talih_pass2_check_native_branch);
 	init_task_work(&talih_pass2_queue_work, talih_pass2_report_action_queue);
