@@ -2060,6 +2060,7 @@ static struct talih_pass2_core_state {
 	bool enabled, committed;
 } talih_pass2_core_states[ARRAY_SIZE(talih_pass2_core_images)];
 static struct path talih_pass2_framework_binder, talih_pass2_service_kmsg;
+static struct path talih_pass2_service_cgroup;
 static DECLARE_COMPLETION(talih_pass2_core_park);
 static struct callback_head talih_pass2_manager_work;
 static void talih_pass2_manager_registered(struct callback_head *work);
@@ -3054,6 +3055,15 @@ static int talih_pass2_manager_prefix_ready(void)
 		if (ret)
 			return ret;
 	}
+	ret = kern_path("/sys/fs/cgroup", LOOKUP_DIRECTORY, &talih_pass2_service_cgroup);
+	if (ret)
+		return ret;
+	if (talih_pass2_service_cgroup.dentry != talih_pass2_service_cgroup.mnt->mnt_root ||
+	    talih_pass2_service_cgroup.dentry->d_sb->s_magic != CGROUP2_SUPER_MAGIC) {
+		path_put(&talih_pass2_service_cgroup);
+		return -EXDEV;
+	}
+
 	ret = kern_path("/sys/fs/pstore", LOOKUP_DIRECTORY, &path);
 	if (!ret) {
 		ret = path.dentry->d_sb->s_magic == SYSFS_MAGIC ? 0 : -EXDEV;
@@ -3181,10 +3191,46 @@ static u32 talih_pass2_action_tag(void)
 	return tag;
 }
 
+static void talih_pass2_report_start_error(void)
+{
+	unsigned long result = untagged_addr(talih_pass2_result);
+	struct {
+		unsigned long text[3];
+		int code;
+	} error;
+	const u8 *bytes = (const u8 *)error.text;
+	char message[192];
+	unsigned int i, len;
+
+	if (!talih_pass2_read_user(result, &error, sizeof(error)))
+		return;
+	/* 实装 ResultError：24 字节 libc++ string，随后是原生错误码。 */
+	if (bytes[0] & 1) {
+		len = min_t(unsigned long, error.text[1], sizeof(message) - 1);
+		if (len && !talih_pass2_read_user(error.text[2], message, len))
+			return;
+	} else {
+		len = bytes[0] >> 1;
+		if (len > 22)
+			return;
+		memcpy(message, bytes + 1, len);
+	}
+	for (i = 0; i < len; i++)
+		if (message[i] < ' ' || message[i] > '~')
+			message[i] = '?';
+	message[len] = '\0';
+	pr_info("TALIH_PASS2_DIAG: native start line=%u code=%d message=%s\n",
+		talih_pass2_followup_line, error.code, message);
+}
+
 static void talih_pass2_capture_followup_result(struct callback_head *work)
 {
+	unsigned int line = talih_pass2_followup_line;
+
 	/* 在 ExecuteCommand 析构 Result 前取值，等原生返回后才关门。 */
 	talih_pass2_followup_tag = talih_pass2_action_tag();
+	if (talih_pass2_followup_tag && (line == 552 || line == 559 || line == 562))
+		talih_pass2_report_start_error();
 	talih_pass2_followup_result_seen = true;
 }
 
@@ -4829,6 +4875,14 @@ bool talih_pass2_core_file_open(const struct file *file)
 		return true;
 	if (!strcmp(file->f_path.dentry->d_name.name, "ylog_buffer"))
 		return false;
+	if (magic == CGROUP2_SUPER_MAGIC) {
+		const struct dentry *dentry = file->f_path.dentry;
+		const char *name = dentry->d_name.name;
+
+		return file->f_path.mnt == talih_pass2_service_cgroup.mnt &&
+		       is_subdir(file->f_path.dentry, talih_pass2_service_cgroup.dentry) &&
+		       (!strcmp(name, "cgroup.procs") || !strcmp(name, "cgroup.subtree_control"));
+	}
 	return magic == TMPFS_MAGIC || magic == PROC_SUPER_MAGIC || magic == CGROUP_SUPER_MAGIC;
 }
 
