@@ -2006,6 +2006,7 @@ static DECLARE_COMPLETION(talih_pass2_prng_exec);
 static struct task_struct *talih_pass2_prng_task;
 static struct path talih_pass2_prng_rng;
 static struct path talih_pass2_bssl_root;
+static unsigned int talih_pass2_bssl_pending;
 static struct talih_pass2_bssl_state {
 	struct task_struct *task;
 	bool enabled, committed, reaped;
@@ -2660,6 +2661,8 @@ out:
 	return 0;
 }
 
+static int talih_pass2_finish_bssl(unsigned int i);
+
 static void talih_pass2_check_action(struct callback_head *work)
 {
 	unsigned long subcontext, command[5], functor[2], invoke, begin, end;
@@ -2668,6 +2671,18 @@ static void talih_pass2_check_action(struct callback_head *work)
 	unsigned long bias = talih_pass2_init_bias;
 	unsigned int step = talih_pass2_next_action;
 	const char *reason;
+
+	if (talih_pass2_bssl_pending) {
+		unsigned int id = talih_pass2_bssl_pending;
+		int ret = talih_pass2_finish_bssl(id - TALIH_PASS2_BSSL32);
+
+		/* 原生事件循环须先回收 exec 服务，才能执行下一条命令。 */
+		pr_info("TALIH_PASS2_DIAG: boringssl self-test %u boundary=%d after exec service\n",
+			id, ret);
+		if (ret)
+			talih_pass2_stop_service(ret);
+		talih_pass2_bssl_pending = 0;
+	}
 
 	/* 供体堆指针带 TBI 标签；GUP 和范围检查使用去标签地址。 */
 	reason = "object read";
@@ -2941,11 +2956,9 @@ static void talih_pass2_followup_return(u32 tag)
 	if (line == 288)
 		path_put(&talih_pass2_restorecon_root);
 	if (line == TALIH_PASS2_BSSL32 || line == TALIH_PASS2_BSSL64) {
-		int ret = tag ? -EIO : talih_pass2_finish_bssl(line - TALIH_PASS2_BSSL32);
-
-		pr_info("TALIH_PASS2_DIAG: boringssl self-test %u boundary=%d\n", line, ret);
-		if (ret)
-			talih_pass2_stop_service(ret);
+		if (tag || talih_pass2_bssl_pending)
+			talih_pass2_stop_service(-EIO);
+		talih_pass2_bssl_pending = line;
 	}
 	if (line == TALIH_PASS2_PRNG && !tag &&
 	    !wait_for_completion_timeout(&talih_pass2_prng_exec, 3 * HZ))
