@@ -1999,7 +1999,7 @@ static enum talih_pass2_followup_phase talih_pass2_followup_phase;
 static u16 talih_pass2_phase_last, talih_pass2_import_last[ARRAY_SIZE(talih_pass2_rc_profiles)];
 static unsigned long talih_pass2_import_verified;
 static unsigned int talih_pass2_builtin_index;
-static struct callback_head talih_pass2_shutdown_work;
+static struct callback_head talih_pass2_shutdown_work, talih_pass2_core_reap_work;
 static atomic_t talih_pass2_shutdown_requested = ATOMIC_INIT(0);
 static struct callback_head talih_pass2_branch_work, talih_pass2_queue_work;
 static unsigned long talih_pass2_queue_manager, talih_pass2_queue_first;
@@ -3454,6 +3454,26 @@ static int talih_pass2_shutdown_hit(struct uprobe_consumer *self, struct pt_regs
 	return 0;
 }
 
+static void talih_pass2_block_core_reap(struct callback_head *work)
+{
+	pr_emerg("TALIH_PASS2_DIAG: native service reap blocked before onrestart\n");
+	talih_pass2_stop_service(-ECHILD);
+}
+
+static int talih_pass2_core_reap_hit(struct uprobe_consumer *self, struct pt_regs *regs)
+{
+	struct talih_pass2_probe *probe;
+
+	if (current->mm != READ_ONCE(talih_pass2_second_mm) ||
+	    talih_pass2_followup_phase != TALIH_PASS2_MANAGER_INIT)
+		return 0;
+	probe = container_of(self, struct talih_pass2_probe, consumer);
+	if (task_pid_nr(current) != 1 || instruction_pointer(regs) != probe->pc ||
+	    task_work_add(current, &talih_pass2_core_reap_work, true))
+		panic("TALIH_PASS2_DIAG: unexpected native service reap probe hit");
+	return 0;
+}
+
 static bool talih_pass2_second_filter(struct uprobe_consumer *self,
 				       enum uprobe_filter_ctx ctx,
 				       struct mm_struct *mm)
@@ -3569,6 +3589,13 @@ static struct talih_pass2_probe talih_pass2_action_probes[] = {
 		.insn = 0xd10183ffU,
 		.consumer = {
 			.handler = talih_pass2_shutdown_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = 0x1131d0UL,
+		.insn = 0xd103c3ffU,
+		.consumer = {
+			.handler = talih_pass2_core_reap_hit,
 			.filter = talih_pass2_second_filter,
 		},
 	}, {
@@ -4455,6 +4482,7 @@ static int talih_pass2_arm_second_stage(struct file *file)
 	init_task_work(&talih_pass2_branch_work, talih_pass2_check_native_branch);
 	init_task_work(&talih_pass2_queue_work, talih_pass2_report_action_queue);
 	init_task_work(&talih_pass2_shutdown_work, talih_pass2_block_native_shutdown);
+	init_task_work(&talih_pass2_core_reap_work, talih_pass2_block_core_reap);
 	init_task_work(&talih_pass2_manager_work, talih_pass2_manager_registered);
 	WRITE_ONCE(talih_pass2_second_mm, mm);
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_action_probes); i++) {
@@ -4984,7 +5012,7 @@ void talih_pass2_note_apex_reap(struct task_struct *task, int status)
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_core_states); i++) {
 		if (task != READ_ONCE(talih_pass2_core_states[i].task))
 			continue;
-		pr_emerg("TALIH_PASS2_DIAG: core service %s died before native reap, status=%#x\n",
+		pr_emerg("TALIH_PASS2_DIAG: core service %s died before task release, status=%#x\n",
 			 talih_pass2_core_images[i].name, status);
 		talih_pass2_stop_service(-ECHILD);
 	}
