@@ -4751,8 +4751,7 @@ static int talih_pass2_verify_prng_elf(struct file *file)
 		return ret;
 	crc = crc32_le(~0U, image, size) ^ ~0U;
 	vfree(image);
-	pr_info("TALIH_PASS2_DIAG: prng_seeder ELF bytes=%lld crc32=%08x
-", size, crc);
+	pr_info("TALIH_PASS2_DIAG: prng_seeder ELF bytes=%lld crc32=%08x\n", size, crc);
 	return size == 154312 && crc == 0x8e2d2639 ? 0 : -EBADMSG;
 }
 
@@ -4926,12 +4925,11 @@ static int exec_binprm(struct linux_binprm *bprm)
 							"/apex/com.android.runtime/bin/linker64",
 							"u:r:prng_seeder:s0");
 			if (ret) {
-				pr_info("TALIH_PASS2_DIAG: prng_seeder context rejected: %d
-", ret);
+				pr_info("TALIH_PASS2_DIAG: prng_seeder context rejected: %d\n",
+					ret);
 				do_exit(127 << 8);
 			}
-			pr_info("TALIH_PASS2_DIAG: prng_seeder exec committed
-");
+			pr_info("TALIH_PASS2_DIAG: prng_seeder exec committed\n");
 			complete(&talih_pass2_prng_exec);
 		}
 	} else if (service_exec == TALIH_PASS2_EXEC_LINKERCONFIG) {
