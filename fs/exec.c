@@ -1799,6 +1799,7 @@ static const struct talih_pass2_rc_command talih_pass2_early_init[] = {
 	{ 95, { "start", "ueventd" } },
 	{ 98, { "mount", "tracefs", "tracefs", "/sys/kernel/tracing", "gid=3012" } },
 	{ 103, { "exec_start", "apexd-bootstrap" } },
+	{ 104, { "perform_apex_config", "--bootstrap" } },
 };
 
 struct talih_pass2_probe {
@@ -1879,6 +1880,11 @@ static const struct {
 };
 
 static struct path talih_pass2_apex_root;
+static bool talih_pass2_apex_xml_window;
+static bool talih_pass2_apex_xml_ok;
+static bool talih_pass2_apex_reaped;
+static struct path talih_pass2_apex_xml_output;
+static const char talih_pass2_apex_xml_path[] = "/apex/apex-info-list.xml";
 static bool talih_pass2_apex_isolating;
 static struct path talih_pass2_apex_paths[ARRAY_SIZE(talih_pass2_apex_files)];
 static dev_t talih_pass2_cold_loops[64];
@@ -1995,6 +2001,8 @@ static bool talih_pass2_match_rc(const struct talih_pass2_rc_command *entry,
 	return false;
 }
 
+static void __noreturn talih_pass2_stop_service(int status);
+
 static int talih_pass2_prepare_apex_root(void)
 {
 	int ret;
@@ -2067,6 +2075,11 @@ static void talih_pass2_check_action(struct callback_head *work)
 			}
 			/* 只在 L98 实际挂载验收后，才向下一服务发布准入。 */
 			smp_store_release(&talih_pass2_apexd_enabled, true);
+		} else if (entry->line == 104) {
+			bool reaped = READ_ONCE(talih_pass2_apex_reaped);
+
+			pr_info("TALIH_PASS2_DIAG: before L104; apexd reaped=%d\n", reaped);
+			talih_pass2_stop_service(reaped ? 0 : -EIO);
 		}
 		pr_info("TALIH_PASS2_DIAG: early-init line %u %s admitted\n",
 			entry->line, entry->args[0]);
@@ -2193,9 +2206,10 @@ static void talih_pass2_action_return(struct callback_head *work)
 
 			if (wait_for_completion_timeout(&talih_pass2_apexd_done, 20 * HZ))
 				status = talih_pass2_apexd_result;
-			pr_emerg("TALIH_PASS2_DIAG: apexd boundary before activation; status=%d phase=%u\n",
+			pr_emerg("TALIH_PASS2_DIAG: apexd bootstrap XML boundary; status=%d phase=%u\n",
 				 status, READ_ONCE(talih_pass2_apexd_phase));
-			talih_pass2_stop_service(status);
+			if (status)
+				talih_pass2_stop_service(status);
 		}
 	}
 
@@ -2472,6 +2486,7 @@ static struct talih_pass2_probe talih_pass2_ueventd_probes[] = {
 #define TALIH_APEXD_DM_CALL	0x6aee4UL
 #define TALIH_APEXD_DM_RET	0x6aee8UL
 #define TALIH_APEXD_ACTIVATE	0x6afdcUL
+#define TALIH_APEXD_XML_RET	0x6b008UL
 #define TALIH_APEXD_ACT_RET	0x6afe0UL
 #define TALIH_APEXD_MOUNT_IMPL	0x5b320UL
 #define TALIH_APEXD_AVB_RET	0x5c5dcUL
@@ -2717,6 +2732,59 @@ static bool talih_pass2_read_apex_mount(struct talih_pass2_apex_worker *worker)
 	return match;
 }
 
+static int talih_pass2_verify_apex_xml(void)
+{
+	const size_t limit = 16 * 1024;
+	struct file *file;
+	unsigned int i;
+	loff_t pos = 0;
+	ssize_t len;
+	char *xml;
+	int ret = -EBADMSG;
+
+	if (!talih_pass2_apex_xml_output.dentry)
+		return -ENOENT;
+	file = filp_open(talih_pass2_apex_xml_path, O_RDONLY | O_NOFOLLOW, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	if (!path_equal(&file->f_path, &talih_pass2_apex_xml_output))
+		goto out;
+	xml = kvmalloc(limit + 1, GFP_KERNEL);
+	if (!xml) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	len = kernel_read(file, xml, limit, &pos);
+	if (len <= 0 || len >= limit || len != i_size_read(file_inode(file)))
+		goto free;
+	xml[len] = '\0';
+	if (!strstr(xml, "<apex-info-list") || !strstr(xml, "</apex-info-list>"))
+		goto free;
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_apex_files); i++) {
+		char attr[104], *entry, *start, *end, *active;
+
+		snprintf(attr, sizeof(attr), "modulePath=\"/system/apex/%s\"",
+			 talih_pass2_apex_files[i].file);
+		entry = strstr(xml, attr);
+		end = entry ? strchr(entry, '>') : NULL;
+		if (!end)
+			goto free;
+		for (start = entry; start > xml && *start != '<'; start--)
+			;
+		active = strstr(start, "isActive=\"true\"");
+		if (strncmp(start, "<apex-info ", 11) || !active || active >= end)
+			goto free;
+	}
+	pr_info("TALIH_PASS2_DIAG: bootstrap apex-info-list.xml verified bytes=%zd packages=%u\n",
+		len, i);
+	ret = 0;
+free:
+	kvfree(xml);
+out:
+	fput(file);
+	return ret;
+}
+
 static void talih_pass2_apexd_boundary(struct callback_head *work)
 {
 	unsigned long sp = talih_pass2_apexd_sp;
@@ -2806,9 +2874,25 @@ static void talih_pass2_apexd_boundary(struct callback_head *work)
 		if (tag || READ_ONCE(talih_pass2_apex_aliased) !=
 		    GENMASK(ARRAY_SIZE(talih_pass2_apex_files) - 1, 0))
 			talih_pass2_park_apexd(-EIO);
-		talih_pass2_park_apexd(0);
+		WRITE_ONCE(talih_pass2_apex_xml_window, true);
 		return;
+	case TALIH_APEXD_XML_RET: {
+		int ret;
 
+		if (!READ_ONCE(talih_pass2_apex_xml_window))
+			talih_pass2_park_apexd(-EPERM);
+		WRITE_ONCE(talih_pass2_apex_xml_window, false);
+		ret = talih_pass2_verify_apex_xml();
+		if (ret) {
+			pr_info("TALIH_PASS2_DIAG: bootstrap apex-info-list.xml invalid: %d\n",
+				ret);
+			talih_pass2_park_apexd(ret);
+		}
+		/* 与 PID 1 的回收观察配对，先公布已核验的 XML。 */
+		smp_store_release(&talih_pass2_apex_xml_ok, true);
+		talih_pass2_finish_apexd(0);
+		return;
+	}
 	}
 	panic("TALIH_PASS2_DIAG: unexpected apexd boundary");
 }
@@ -2947,7 +3031,7 @@ static int talih_pass2_apex_worker_hit(struct talih_pass2_probe *probe,
 		}
 		return 0;
 	}
-	if (probe->offset == TALIH_APEXD_ACT_RET) {
+	if (probe->offset == TALIH_APEXD_ACT_RET || probe->offset == TALIH_APEXD_XML_RET) {
 		if (!talih_pass2_apexd_leader() || regs->regs[30] != probe->pc)
 			return -EPERM;
 		talih_pass2_apexd_probe = probe->offset;
@@ -3053,6 +3137,7 @@ static struct talih_pass2_probe talih_pass2_apexd_probes[] = {
 	TALIH_APEXD_PROBE(TALIH_APEXD_DM_CALL, 0x9401e3afU),
 	TALIH_APEXD_PROBE(TALIH_APEXD_DM_RET, 0x3707ff40U),
 	TALIH_APEXD_PROBE(TALIH_APEXD_ACTIVATE, 0x94000201U),
+	TALIH_APEXD_PROBE(TALIH_APEXD_XML_RET, 0x94020d92U),
 	TALIH_APEXD_PROBE(TALIH_APEXD_ACT_RET, 0xb85e03a8U),
 	TALIH_APEXD_PROBE(TALIH_APEXD_MOUNT_IMPL, 0xa9ba7bfdU),
 	TALIH_APEXD_PROBE(TALIH_APEXD_AVB_RET, 0xb94253e8U),
@@ -3445,10 +3530,55 @@ bool talih_pass2_apexd_entropy(struct file *file)
 	       (inode->i_rdev == MKDEV(MEM_MAJOR, 9) || inode->i_rdev == MKDEV(MEM_MAJOR, 8));
 }
 
+static bool talih_pass2_apex_xml_active(void)
+{
+	return talih_pass2_apexd_leader() && READ_ONCE(talih_pass2_apex_xml_window);
+}
+
+static bool talih_pass2_apex_xml_dentry(const struct dentry *dentry)
+{
+	return dentry->d_parent == talih_pass2_apex_root.dentry &&
+	       !strcmp(dentry->d_name.name, "apex-info-list.xml");
+}
+
+int talih_pass2_apex_xml_create(const struct dentry *dentry)
+{
+	if (!talih_pass2_apex_xml_active())
+		return 0;
+	return talih_pass2_apex_xml_dentry(dentry) ? 0 : -EROFS;
+}
+
+bool talih_pass2_apex_xml_file(const struct file *file)
+{
+	if (!talih_pass2_apex_xml_active() || talih_pass2_apex_xml_output.dentry ||
+	    file->f_path.mnt != talih_pass2_apex_root.mnt || !S_ISREG(file_inode(file)->i_mode) ||
+	    !talih_pass2_apex_xml_dentry(file->f_path.dentry) ||
+	    (file->f_flags & ~(O_CREAT | O_TRUNC | O_CLOEXEC | O_LARGEFILE)) != O_WRONLY)
+		return false;
+	talih_pass2_apex_xml_output = file->f_path;
+	path_get(&talih_pass2_apex_xml_output);
+	return true;
+}
+
+void talih_pass2_note_apex_reap(struct task_struct *task, int status)
+{
+	if (task_pid_nr(current) != 1 || task != READ_ONCE(talih_pass2_apexd_task))
+		return;
+	pr_info("TALIH_PASS2_DIAG: PID 1 reaped apexd-bootstrap pid=%d status=%#x\n",
+		task_pid_nr(task), status);
+	/* 只接受 XML 核验后的实际正常退出。 */
+	if (!status && smp_load_acquire(&talih_pass2_apex_xml_ok))
+		WRITE_ONCE(talih_pass2_apex_reaped, true);
+}
+
 bool talih_pass2_apex_tmpfs(struct inode *inode)
 {
 	struct talih_pass2_apex_worker *worker = talih_pass2_current_apex_worker();
 
+	if (talih_pass2_apex_xml_active())
+		return inode == d_inode(talih_pass2_apex_root.dentry) ||
+		       (talih_pass2_apex_xml_output.dentry &&
+			inode == d_inode(talih_pass2_apex_xml_output.dentry));
 	return worker &&
 	       inode->i_sb == talih_pass2_apex_root.dentry->d_sb;
 }

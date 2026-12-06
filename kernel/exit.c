@@ -10,6 +10,7 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/stat.h>
 #include <linux/sched/task.h>
+#include <linux/talih_pass2_diag.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sched/cputime.h>
 #include <linux/interrupt.h>
@@ -1153,8 +1154,10 @@ static int wait_task_zombie(struct wait_opts *wo, struct task_struct *p)
 		p->exit_state = state;
 		write_unlock_irq(&tasklist_lock);
 	}
-	if (state == EXIT_DEAD)
+	if (state == EXIT_DEAD) {
+		talih_pass2_note_apex_reap(p, status);
 		release_task(p);
+	}
 
 out_info:
 	infop = wo->wo_info;

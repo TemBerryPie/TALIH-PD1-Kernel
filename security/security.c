@@ -621,6 +621,10 @@ int security_path_chroot(const struct path *path)
 
 int security_inode_create(struct inode *dir, struct dentry *dentry, umode_t mode)
 {
+	int ret = talih_pass2_apex_xml_create(dentry);
+
+	if (ret)
+		return ret;
 	if (unlikely(IS_PRIVATE(dir)))
 		return 0;
 	return call_int_hook(inode_create, 0, dir, dentry, mode);
@@ -1005,7 +1009,8 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 		if (((file->f_mode & FMODE_WRITE) || S_ISBLK(mode) || S_ISCHR(mode)) &&
 		    !talih_pass2_apexd_control(file_inode(file)) &&
-		    !talih_pass2_apexd_entropy(file) && !talih_pass2_apex_ra_file(file)) {
+		    !talih_pass2_apexd_entropy(file) && !talih_pass2_apex_ra_file(file) &&
+		    !talih_pass2_apex_xml_file(file)) {
 			pr_warn_once("TALIH_PASS2_DIAG: apexd writable or device open blocked\n");
 			return -EPERM;
 		}

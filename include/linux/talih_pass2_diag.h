@@ -4,11 +4,13 @@
 
 #include <linux/types.h>
 
+struct dentry;
 struct dm_ioctl;
 struct file;
 struct inode;
 struct loop_info64;
 struct path;
+struct task_struct;
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 bool talih_pass2_apex_ra_inode(const struct inode *inode);
@@ -29,6 +31,9 @@ int talih_pass2_apex_loop_geometry(dev_t dev, struct file *file,
 				  const struct loop_info64 *info);
 void talih_pass2_note_apex_ioctl(dev_t dev, unsigned int cmd, int result, bool ro);
 int talih_pass2_apex_block_capable(dev_t dev, unsigned int cmd, unsigned long arg, bool ro);
+int talih_pass2_apex_xml_create(const struct dentry *dentry);
+bool talih_pass2_apex_xml_file(const struct file *file);
+void talih_pass2_note_apex_reap(struct task_struct *task, int status);
 int talih_pass2_apex_make_private(const struct path *path);
 void talih_pass2_apex_mount_report(const char *stage, long result);
 int talih_pass2_apex_alias_target(const struct path *source, const struct path *target,
@@ -43,6 +48,20 @@ void talih_pass2_note_dm_create(const struct dm_ioctl *param);
 int talih_pass2_check_mount(const char *dev_name, const struct path *path,
 			   const char *type, unsigned long flags, const void *data);
 #else
+static inline int talih_pass2_apex_xml_create(const struct dentry *dentry)
+{
+	return 0;
+}
+
+static inline bool talih_pass2_apex_xml_file(const struct file *file)
+{
+	return false;
+}
+
+static inline void talih_pass2_note_apex_reap(struct task_struct *task, int status)
+{
+}
+
 static inline bool talih_pass2_apex_ra_inode(const struct inode *inode)
 {
 	return false;
