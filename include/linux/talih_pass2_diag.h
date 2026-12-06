@@ -18,9 +18,10 @@ bool talih_pass2_apex_ra_file(const struct file *file);
 int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count);
 void talih_pass2_note_policy_load(size_t size);
 bool talih_pass2_apexd_scope(void);
-bool talih_pass2_prng_scope(void);
-bool talih_pass2_prng_volatile_inode(const struct inode *inode);
-bool talih_pass2_prng_file(const struct file *file, bool write, bool open);
+bool talih_pass2_volatile_scope(void);
+bool talih_pass2_volatile_dentry(const struct dentry *dentry);
+bool talih_pass2_volatile_inode(const struct inode *inode);
+bool talih_pass2_volatile_file(const struct file *file, bool write, bool open);
 bool talih_pass2_linker_scope(void);
 bool talih_pass2_linker_inode(const struct inode *inode);
 bool talih_pass2_linker_file(const struct file *file);
@@ -89,17 +90,22 @@ static inline void talih_pass2_note_policy_load(size_t size)
 {
 }
 
-static inline bool talih_pass2_prng_scope(void)
+static inline bool talih_pass2_volatile_scope(void)
 {
 	return false;
 }
 
-static inline bool talih_pass2_prng_volatile_inode(const struct inode *inode)
+static inline bool talih_pass2_volatile_dentry(const struct dentry *dentry)
 {
 	return false;
 }
 
-static inline bool talih_pass2_prng_file(const struct file *file, bool write, bool open)
+static inline bool talih_pass2_volatile_inode(const struct inode *inode)
+{
+	return false;
+}
+
+static inline bool talih_pass2_volatile_file(const struct file *file, bool write, bool open)
 {
 	return true;
 }

@@ -279,7 +279,7 @@ int security_capset(struct cred *new, const struct cred *old,
 int security_capable(const struct cred *cred, struct user_namespace *ns,
 		     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && (talih_pass2_prng_scope() ||
+	if (cap == CAP_SYS_ADMIN && (talih_pass2_volatile_scope() ||
 				     talih_pass2_linker_scope() ||
 	    (talih_pass2_apexd_scope() && !talih_pass2_apexd_admin_check())))
 		return -EPERM;
@@ -289,7 +289,7 @@ int security_capable(const struct cred *cred, struct user_namespace *ns,
 int security_capable_noaudit(const struct cred *cred, struct user_namespace *ns,
 			     int cap)
 {
-	if (cap == CAP_SYS_ADMIN && (talih_pass2_prng_scope() ||
+	if (cap == CAP_SYS_ADMIN && (talih_pass2_volatile_scope() ||
 				     talih_pass2_linker_scope() ||
 	    (talih_pass2_apexd_scope() && !talih_pass2_apexd_admin_check())))
 		return -EPERM;
@@ -412,7 +412,7 @@ int security_sb_mount(const char *dev_name, const struct path *path,
 
 int security_sb_umount(struct vfsmount *mnt, int flags)
 {
-	if (talih_pass2_apexd_scope() || talih_pass2_linker_scope() || talih_pass2_prng_scope())
+	if (talih_pass2_apexd_scope() || talih_pass2_linker_scope() || talih_pass2_volatile_scope())
 		return -EPERM;
 	return call_int_hook(sb_umount, 0, mnt, flags);
 }
@@ -624,6 +624,8 @@ int security_path_chroot(const struct path *path)
 
 int security_inode_create(struct inode *dir, struct dentry *dentry, umode_t mode)
 {
+	if (talih_pass2_volatile_scope() && !talih_pass2_volatile_dentry(dentry))
+		return -EPERM;
 	int ret = talih_pass2_apex_xml_create(dentry);
 
 	if (ret)
@@ -637,6 +639,8 @@ EXPORT_SYMBOL_GPL(security_inode_create);
 int security_inode_link(struct dentry *old_dentry, struct inode *dir,
 			 struct dentry *new_dentry)
 {
+	if (talih_pass2_volatile_scope())
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(old_dentry))))
 		return 0;
 	return call_int_hook(inode_link, 0, old_dentry, dir, new_dentry);
@@ -644,6 +648,8 @@ int security_inode_link(struct dentry *old_dentry, struct inode *dir,
 
 int security_inode_unlink(struct inode *dir, struct dentry *dentry)
 {
+	if (talih_pass2_volatile_scope() && !talih_pass2_volatile_dentry(dentry))
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
 	return call_int_hook(inode_unlink, 0, dir, dentry);
@@ -652,6 +658,8 @@ int security_inode_unlink(struct inode *dir, struct dentry *dentry)
 int security_inode_symlink(struct inode *dir, struct dentry *dentry,
 			    const char *old_name)
 {
+	if (talih_pass2_volatile_scope())
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(dir)))
 		return 0;
 	return call_int_hook(inode_symlink, 0, dir, dentry, old_name);
@@ -659,6 +667,8 @@ int security_inode_symlink(struct inode *dir, struct dentry *dentry,
 
 int security_inode_mkdir(struct inode *dir, struct dentry *dentry, umode_t mode)
 {
+	if (talih_pass2_volatile_scope())
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(dir)))
 		return 0;
 	return call_int_hook(inode_mkdir, 0, dir, dentry, mode);
@@ -667,6 +677,8 @@ EXPORT_SYMBOL_GPL(security_inode_mkdir);
 
 int security_inode_rmdir(struct inode *dir, struct dentry *dentry)
 {
+	if (talih_pass2_volatile_scope())
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
 	return call_int_hook(inode_rmdir, 0, dir, dentry);
@@ -674,6 +686,8 @@ int security_inode_rmdir(struct inode *dir, struct dentry *dentry)
 
 int security_inode_mknod(struct inode *dir, struct dentry *dentry, umode_t mode, dev_t dev)
 {
+	if (talih_pass2_volatile_scope())
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(dir)))
 		return 0;
 	return call_int_hook(inode_mknod, 0, dir, dentry, mode, dev);
@@ -683,6 +697,8 @@ int security_inode_rename(struct inode *old_dir, struct dentry *old_dentry,
 			   struct inode *new_dir, struct dentry *new_dentry,
 			   unsigned int flags)
 {
+	if (talih_pass2_volatile_scope())
+		return -EPERM;
         if (unlikely(IS_PRIVATE(d_backing_inode(old_dentry)) ||
             (d_is_positive(new_dentry) && IS_PRIVATE(d_backing_inode(new_dentry)))))
 		return 0;
@@ -715,8 +731,8 @@ int security_inode_follow_link(struct dentry *dentry, struct inode *inode,
 
 int security_inode_permission(struct inode *inode, int mask)
 {
-	if ((mask & MAY_WRITE) && talih_pass2_prng_scope() &&
-	    !talih_pass2_prng_volatile_inode(inode))
+	if ((mask & MAY_WRITE) && talih_pass2_volatile_scope() &&
+	    !talih_pass2_volatile_inode(inode))
 		return -EROFS;
 	if ((mask & MAY_WRITE) && talih_pass2_linker_scope() && !talih_pass2_linker_inode(inode))
 		return -EROFS;
@@ -733,6 +749,8 @@ int security_inode_setattr(struct dentry *dentry, struct iattr *attr)
 {
 	int ret;
 
+	if (talih_pass2_volatile_scope() && !talih_pass2_volatile_dentry(dentry))
+		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
 	ret = call_int_hook(inode_setattr, 0, dentry, attr);
@@ -754,7 +772,7 @@ int security_inode_setxattr(struct dentry *dentry, const char *name,
 {
 	int ret;
 
-	if (talih_pass2_prng_scope() || !talih_pass2_restorecon_allowed(dentry))
+	if (talih_pass2_volatile_scope() || !talih_pass2_restorecon_allowed(dentry))
 		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
@@ -802,7 +820,7 @@ int security_inode_removexattr(struct dentry *dentry, const char *name)
 {
 	int ret;
 
-	if (talih_pass2_prng_scope() || !talih_pass2_restorecon_allowed(dentry))
+	if (talih_pass2_volatile_scope() || !talih_pass2_restorecon_allowed(dentry))
 		return -EPERM;
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
@@ -897,7 +915,8 @@ int security_file_permission(struct file *file, int mask)
 {
 	int ret;
 
-	if (talih_pass2_prng_scope() && !talih_pass2_prng_file(file, mask & MAY_WRITE, false))
+	if (talih_pass2_volatile_scope() &&
+	    !talih_pass2_volatile_file(file, mask & MAY_WRITE, false))
 		return -EPERM;
 	if ((mask & MAY_WRITE) && talih_pass2_linker_scope() &&
 	    file_inode(file)->i_sb->s_magic != PIPEFS_MAGIC &&
@@ -932,7 +951,7 @@ int security_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct inode *inode = file_inode(file);
 
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
-	    (talih_pass2_linker_scope() || talih_pass2_prng_scope()))
+	    (talih_pass2_linker_scope() || talih_pass2_volatile_scope()))
 		return -EPERM;
 	if ((S_ISBLK(inode->i_mode) || S_ISCHR(inode->i_mode)) &&
 	    talih_pass2_apexd_scope() &&
@@ -1026,8 +1045,8 @@ int security_file_open(struct file *file, const struct cred *cred)
 {
 	int ret;
 
-	if (talih_pass2_prng_scope() &&
-	    !talih_pass2_prng_file(file, file->f_mode & FMODE_WRITE, true))
+	if (talih_pass2_volatile_scope() &&
+	    !talih_pass2_volatile_file(file, file->f_mode & FMODE_WRITE, true))
 		return -EPERM;
 	if (talih_pass2_linker_scope()) {
 		umode_t mode = file_inode(file)->i_mode;
@@ -1057,7 +1076,7 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 int security_task_alloc(struct task_struct *task, unsigned long clone_flags)
 {
-	if (talih_pass2_prng_scope() || talih_pass2_linker_scope() ||
+	if (talih_pass2_volatile_scope() || talih_pass2_linker_scope() ||
 	    (!(clone_flags & CLONE_THREAD) && talih_pass2_apexd_scope()))
 		return -EPERM;
 	return call_int_hook(task_alloc, 0, task, clone_flags);
@@ -1425,7 +1444,7 @@ EXPORT_SYMBOL(security_unix_may_send);
 
 int security_socket_create(int family, int type, int protocol, int kern)
 {
-	if (talih_pass2_prng_scope())
+	if (talih_pass2_volatile_scope())
 		return -EPERM;
 	return call_int_hook(socket_create, 0, family, type, protocol, kern);
 }
@@ -1444,7 +1463,7 @@ int security_socket_bind(struct socket *sock, struct sockaddr *address, int addr
 
 int security_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)
 {
-	if (talih_pass2_prng_scope())
+	if (talih_pass2_volatile_scope())
 		return -EPERM;
 	return call_int_hook(socket_connect, 0, sock, address, addrlen);
 }
