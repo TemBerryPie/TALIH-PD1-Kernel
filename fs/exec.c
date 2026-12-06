@@ -2008,8 +2008,10 @@ static const struct talih_pass2_bssl_image {
 	const char *path, *interpreter, *domain;
 	u32 size, crc;
 } talih_pass2_bssl_images[] = {
-	{ .path = "/vendor/bin/boringssl_self_test32" },
-	{ .path = "/vendor/bin/boringssl_self_test64" },
+	{ "/vendor/bin/boringssl_self_test32", "/system/bin/linker",
+	  "u:r:vendor_boringssl_self_test:s0", 3328, 0xc574ccbd },
+	{ "/vendor/bin/boringssl_self_test64", "/system/bin/linker64",
+	  "u:r:vendor_boringssl_self_test:s0", 11312, 0x367522ec },
 };
 static const struct talih_pass2_ram_mount *talih_pass2_followup_mount;
 static struct path talih_pass2_mount_target, talih_pass2_restorecon_root;
