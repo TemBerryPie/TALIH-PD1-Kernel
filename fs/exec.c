@@ -3168,8 +3168,8 @@ static int talih_pass2_get_tail_mnt(struct path *mnt)
 {
 	int ret = kern_path("/mnt", LOOKUP_DIRECTORY, mnt);
 
-	if (!ret && (mnt->dentry != mnt->mnt_root || mnt->dentry->d_sb->s_magic != TMPFS_MAGIC ||
-		     __mnt_is_readonly(mnt->mnt))) {
+	if (!ret && (mnt->dentry != mnt->mnt->mnt_root ||
+		     mnt->dentry->d_sb->s_magic != TMPFS_MAGIC || __mnt_is_readonly(mnt->mnt))) {
 		path_put(mnt);
 		ret = -EXDEV;
 	}
