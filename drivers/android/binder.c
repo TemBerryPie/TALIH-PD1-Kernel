@@ -5846,8 +5846,9 @@ err:
 		pr_info("%d:%d ioctl %x %lx returned %d\n", proc->pid, current->pid, cmd, arg, ret);
 err_unlocked:
 	trace_binder_ioctl_done(ret);
-	if (cmd == BINDER_SET_CONTEXT_MGR || cmd == BINDER_SET_CONTEXT_MGR_EXT)
-		talih_pass2_note_framework_mgr(filp, cmd, proc->context->name, ret);
+	if (cmd == BINDER_VERSION || cmd == BINDER_SET_MAX_THREADS ||
+	    cmd == BINDER_SET_CONTEXT_MGR || cmd == BINDER_SET_CONTEXT_MGR_EXT)
+		talih_pass2_note_framework_ioctl(filp, cmd, proc->context->name, ret);
 	return ret;
 }
 
@@ -5892,8 +5893,10 @@ static int binder_mmap(struct file *filp, struct vm_area_struct *vma)
 	struct binder_proc *proc = filp->private_data;
 	const char *failure_string;
 
-	if (proc->tsk != current->group_leader)
-		return -EINVAL;
+	if (proc->tsk != current->group_leader) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	if ((vma->vm_end - vma->vm_start) > SZ_4M)
 		vma->vm_end = vma->vm_start + SZ_4M;
@@ -5917,15 +5920,17 @@ static int binder_mmap(struct file *filp, struct vm_area_struct *vma)
 
 	ret = binder_alloc_mmap_handler(&proc->alloc, vma);
 	if (ret)
-		return ret;
+		goto out;
 	mutex_lock(&proc->files_lock);
 	proc->files = get_files_struct(current);
 	mutex_unlock(&proc->files_lock);
-	return 0;
+	goto out;
 
 err_bad_arg:
 	pr_err("%s: %d %lx-%lx %s failed %d\n", __func__,
 	       proc->pid, vma->vm_start, vma->vm_end, failure_string, ret);
+out:
+	talih_pass2_note_framework_mmap(filp, ret);
 	return ret;
 }
 

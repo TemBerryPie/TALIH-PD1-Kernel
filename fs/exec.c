@@ -5012,6 +5012,18 @@ static bool talih_pass2_framework_task(void)
 	return current == READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].task);
 }
 
+static bool talih_pass2_framework_committed(void)
+{
+	return talih_pass2_framework_task() &&
+	       READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].committed);
+}
+
+static bool talih_pass2_framework_file(const struct file *file)
+{
+	return talih_pass2_framework_committed() &&
+	       path_equal(&file->f_path, &talih_pass2_framework_binder);
+}
+
 static unsigned int talih_pass2_getcon_line(void)
 {
 	unsigned int line = READ_ONCE(talih_pass2_followup_line);
@@ -5028,6 +5040,10 @@ void talih_pass2_note_getcon_open(const char *name, int flags, int result)
 {
 	unsigned int line = talih_pass2_getcon_line();
 
+	if (talih_pass2_framework_committed() &&
+	    (!strcmp(name, "/dev/binder") || !strcmp(name, "/dev/binderfs/binder")))
+		pr_info("TALIH_PASS2_DIAG: framework binder open pid=%d flags=%#x result=%d\n",
+			task_pid_nr(current), flags, result);
 	if (!line)
 		return;
 	if (!strcmp(name, "/sys/fs/selinux/create")) {
@@ -5116,9 +5132,7 @@ bool talih_pass2_core_file_open(const struct file *file)
 
 bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd)
 {
-	if (!talih_pass2_framework_task() ||
-	    !READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].committed) ||
-	    !path_equal(&file->f_path, &talih_pass2_framework_binder))
+	if (!talih_pass2_framework_file(file))
 		return false;
 	return cmd == BINDER_VERSION || cmd == BINDER_SET_MAX_THREADS ||
 	       cmd == BINDER_SET_CONTEXT_MGR || cmd == BINDER_SET_CONTEXT_MGR_EXT;
@@ -5140,6 +5154,10 @@ bool talih_pass2_volatile_inode(const struct inode *inode)
 {
 	unsigned long magic = inode->i_sb->s_magic;
 
+	/* may_open 先核 inode，具体挂载路径仍由 file_open 核验。 */
+	if (talih_pass2_framework_committed() &&
+	    inode == d_inode(talih_pass2_framework_binder.dentry))
+		return true;
 	return magic == SOCKFS_MAGIC || magic == PIPEFS_MAGIC || magic == ANON_INODE_FS_MAGIC ||
 	       (talih_pass2_bssl_current() >= 0 &&
 		inode->i_sb == talih_pass2_bssl_root.dentry->d_sb);
@@ -5150,8 +5168,7 @@ bool talih_pass2_volatile_file(const struct file *file, bool write, bool open)
 	struct inode *inode = file_inode(file);
 	unsigned long magic = inode->i_sb->s_magic;
 
-	if (talih_pass2_framework_task() &&
-	    path_equal(&file->f_path, &talih_pass2_framework_binder))
+	if (talih_pass2_framework_file(file))
 		return true;
 	if (S_ISBLK(inode->i_mode))
 		return false;
@@ -5273,11 +5290,24 @@ static void talih_pass2_manager_registered(struct callback_head *work)
 		wait_for_completion(&talih_pass2_core_park);
 }
 
-void talih_pass2_note_framework_mgr(const struct file *file, unsigned int cmd,
-				   const char *name, int result)
+void talih_pass2_note_framework_mmap(const struct file *file, int result)
 {
-	if (!talih_pass2_framework_ioctl(file, cmd) || !name || strcmp(name, "binder") ||
-	    !uid_eq(current_euid(), KUIDT_INIT(1000)))
+	if (talih_pass2_framework_file(file))
+		pr_info("TALIH_PASS2_DIAG: framework binder mmap pid=%d result=%d\n",
+			task_pid_nr(current), result);
+}
+
+void talih_pass2_note_framework_ioctl(const struct file *file, unsigned int cmd,
+				     const char *name, int result)
+{
+	if (!talih_pass2_framework_ioctl(file, cmd) || !name || strcmp(name, "binder"))
+		return;
+	if (cmd != BINDER_SET_CONTEXT_MGR && cmd != BINDER_SET_CONTEXT_MGR_EXT) {
+		pr_info("TALIH_PASS2_DIAG: framework binder ioctl pid=%d cmd=%#x result=%d\n",
+			task_pid_nr(current), cmd, result);
+		return;
+	}
+	if (!uid_eq(current_euid(), KUIDT_INIT(1000)))
 		return;
 	pr_info("TALIH_PASS2_DIAG: framework context manager pid=%d cmd=%#x result=%d\n",
 		task_pid_nr(current), cmd, result);
