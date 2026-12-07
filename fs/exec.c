@@ -4514,26 +4514,43 @@ static int talih_pass2_arm_action_probe(struct mm_struct *mm, struct inode *inod
 	return 0;
 }
 
+#define TALIH_PASS2_GETCON_RETURN	0x116fdcUL
+#define TALIH_PASS2_GETCON_GOT		0x35e210UL
+#define TALIH_PASS2_GETCON_ENTRY	0x147a0UL
+#define TALIH_PASS2_GETCON_FREE_RET	0x14834UL
+#define TALIH_PASS2_GETCON_LIB_EXIT	0x14840UL
+#define TALIH_PASS2_GETCON_OK		0x116fe4UL
+#define TALIH_PASS2_GETCON_ERROR	0x117170UL
+
 static unsigned int talih_pass2_getcon_line(void);
 static struct callback_head talih_pass2_getcon_work;
-static unsigned long talih_pass2_getcon_site, talih_pass2_getcon_tls;
-static long talih_pass2_getcon_value;
-static bool talih_pass2_getcon_errno_abi;
+static unsigned long talih_pass2_getcon_lib_bias;
+static struct {
+	unsigned long site, sp, lr;
+	int value;
+	bool z;
+} talih_pass2_getcon_trace;
 
 static void talih_pass2_report_getcon(struct callback_head *work)
 {
-	unsigned long pthread;
-	int error = -1;
+	unsigned long site = talih_pass2_getcon_trace.site;
+	unsigned long ptr;
+	int direct = -1, bound = -1, output = -1;
 
-	if (talih_pass2_getcon_errno_abi && talih_pass2_getcon_tls &&
-	    ((talih_pass2_getcon_site == 0x14754 && !talih_pass2_getcon_value) ||
-	     (talih_pass2_getcon_site != 0x14754 && talih_pass2_getcon_value < 0)) &&
-	    talih_pass2_read_user(talih_pass2_getcon_tls + 8, &pthread, sizeof(pthread)) &&
-	    pthread)
-		talih_pass2_read_user(pthread + 0x300, &error, sizeof(error));
-	pr_info("TALIH_PASS2_DIAG: getcon stage line=%u site=%lx result=%ld errno=%d\n",
-		talih_pass2_getcon_line(), talih_pass2_getcon_site,
-		talih_pass2_getcon_value, error);
+	if (site == TALIH_PASS2_GETCON_LIB_EXIT)
+		direct = talih_pass2_getcon_trace.lr ==
+			talih_pass2_init_bias + TALIH_PASS2_GETCON_RETURN;
+	if (site == TALIH_PASS2_GETCON_OK || site == TALIH_PASS2_GETCON_ERROR) {
+		if (talih_pass2_read_user(talih_pass2_init_bias + TALIH_PASS2_GETCON_GOT,
+					 &ptr, sizeof(ptr)))
+			bound = ptr == talih_pass2_getcon_lib_bias + TALIH_PASS2_GETCON_ENTRY;
+		if (talih_pass2_read_user(talih_pass2_getcon_trace.sp + 0x18,
+					 &ptr, sizeof(ptr)))
+			output = !!ptr;
+	}
+	pr_info("TALIH_PASS2_DIAG: getcon return line=%u site=%lx result=%d z=%d direct=%d bound=%d output=%d\n",
+		talih_pass2_getcon_line(), site, talih_pass2_getcon_trace.value,
+		talih_pass2_getcon_trace.z, direct, bound, output);
 }
 
 static int talih_pass2_getcon_hit(struct uprobe_consumer *self, struct pt_regs *regs)
@@ -4545,14 +4562,12 @@ static int talih_pass2_getcon_hit(struct uprobe_consumer *self, struct pt_regs *
 	probe = container_of(self, struct talih_pass2_probe, consumer);
 	if (instruction_pointer(regs) != probe->pc)
 		return 0;
-	talih_pass2_getcon_site = probe->offset;
-	talih_pass2_getcon_tls = read_sysreg(tpidr_el0);
-	if (probe->offset == 0x14754)
-		talih_pass2_getcon_value = !!regs->regs[0];
-	else if (probe->offset == 0x14704)
-		talih_pass2_getcon_value = (long)regs->regs[0];
-	else
-		talih_pass2_getcon_value = (s32)regs->regs[0];
+	talih_pass2_getcon_trace.site = probe->offset;
+	talih_pass2_getcon_trace.sp = regs->sp;
+	talih_pass2_getcon_trace.lr = regs->regs[30];
+	talih_pass2_getcon_trace.z = !!(regs->pstate & PSR_Z_BIT);
+	talih_pass2_getcon_trace.value = (s32)regs->regs[
+		probe->offset == TALIH_PASS2_GETCON_FREE_RET ? 19 : 0];
 	if (task_work_add(current, &talih_pass2_getcon_work, true))
 		pr_warn_once("TALIH_PASS2_DIAG: getcon trace work unavailable\n");
 	return 0;
@@ -4561,10 +4576,20 @@ static int talih_pass2_getcon_hit(struct uprobe_consumer *self, struct pt_regs *
 #define TALIH_GETCON_PROBE(off, word) { .offset = off, .insn = word, .consumer = { \
 	.handler = talih_pass2_getcon_hit, .filter = talih_pass2_second_filter } }
 static struct talih_pass2_probe talih_pass2_getcon_probes[] = {
-	TALIH_GETCON_PROBE(0x14704, 0xaa0003f6U),
-	TALIH_GETCON_PROBE(0x14754, 0xf100001fU),
-	TALIH_GETCON_PROBE(0x147f0, 0x340000c0U),
 	TALIH_GETCON_PROBE(0x14818, 0xf94016a8U),
+	TALIH_GETCON_PROBE(TALIH_PASS2_GETCON_FREE_RET, 0x2a1303e0U),
+	TALIH_GETCON_PROBE(TALIH_PASS2_GETCON_LIB_EXIT, 0xf94013f5U),
+};
+
+/* 在原生分支落点采样，不探测 CMP/条件跳转指令本身。 */
+static struct talih_pass2_probe talih_pass2_context_probes[] = {
+	TALIH_GETCON_PROBE(TALIH_PASS2_GETCON_OK, 0x394002c8U),
+	TALIH_GETCON_PROBE(TALIH_PASS2_GETCON_ERROR, 0xd0001237U),
+	TALIH_GETCON_PROBE(0x117008, 0xd0fff7e0U),
+	TALIH_GETCON_PROBE(0x117294, 0xd0001228U),
+	TALIH_GETCON_PROBE(0x117470, 0xf94007e1U),
+	TALIH_GETCON_PROBE(0x117038, 0xd0001228U),
+	TALIH_GETCON_PROBE(0x1174d0, 0x3dc00be0U),
 };
 #undef TALIH_GETCON_PROBE
 
@@ -4595,38 +4620,46 @@ static struct file *talih_pass2_getcon_image(const char *path, size_t bytes, u32
 
 static int talih_pass2_arm_getcon(void)
 {
-	struct vm_area_struct *vma;
 	struct mm_struct *mm = current->mm;
 	struct file *file;
-	unsigned int i;
+	unsigned int lib = 0, init = 0;
 	int ret = 0;
 
-	file = talih_pass2_getcon_image("/system/lib64/bootstrap/libc.so", 1258352, 0x3f506626);
-	if (!IS_ERR(file)) {
-		down_read(&mm->mmap_sem);
-		for (vma = mm->mmap; vma; vma = vma->vm_next) {
-			if (vma->vm_file && (vma->vm_flags & VM_EXEC) &&
-			    file_inode(vma->vm_file) == file_inode(file)) {
-				talih_pass2_getcon_errno_abi = true;
-				break;
-			}
-		}
-		up_read(&mm->mmap_sem);
-		fput(file);
-	}
 	file = talih_pass2_getcon_image("/system/lib64/libselinux.so", 147808, 0xe1816240);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 	init_task_work(&talih_pass2_getcon_work, talih_pass2_report_getcon);
-	for (i = 0; i < ARRAY_SIZE(talih_pass2_getcon_probes); i++) {
-		ret = talih_pass2_arm_action_probe(mm, file_inode(file),
-					       &talih_pass2_getcon_probes[i]);
+	for (; lib < ARRAY_SIZE(talih_pass2_getcon_probes); lib++) {
+		struct talih_pass2_probe *probe = &talih_pass2_getcon_probes[lib];
+		unsigned long bias;
+
+		ret = talih_pass2_arm_action_probe(mm, file_inode(file), probe);
 		if (ret)
 			break;
+		bias = probe->pc - probe->offset;
+		if (lib && bias != talih_pass2_getcon_lib_bias) {
+			ret = -ENOEXEC;
+			break;
+		}
+		talih_pass2_getcon_lib_bias = bias;
 	}
 	fput(file);
-	pr_info("TALIH_PASS2_DIAG: getcon probes=%u errno_abi=%d result=%d\n",
-		i, talih_pass2_getcon_errno_abi, ret);
+	if (ret)
+		goto out;
+	for (; init < ARRAY_SIZE(talih_pass2_context_probes); init++) {
+		struct talih_pass2_probe *probe = &talih_pass2_context_probes[init];
+
+		ret = talih_pass2_arm_action_probe(mm, talih_pass2_init_inode, probe);
+		if (ret)
+			break;
+		if (probe->pc - probe->offset != talih_pass2_init_bias) {
+			ret = -ENOEXEC;
+			break;
+		}
+	}
+ out:
+	pr_info("TALIH_PASS2_DIAG: getcon return probes lib=%u init=%u result=%d\n",
+		lib, init, ret);
 	return ret;
 }
 
