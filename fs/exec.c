@@ -2061,7 +2061,7 @@ static struct talih_pass2_core_state {
 	bool enabled, committed;
 } talih_pass2_core_states[ARRAY_SIZE(talih_pass2_core_images)];
 static struct path talih_pass2_framework_binder, talih_pass2_service_kmsg;
-static struct path talih_pass2_service_cgroup;
+static struct path talih_pass2_service_cgroup, talih_pass2_service_create;
 static DECLARE_COMPLETION(talih_pass2_core_park);
 static struct callback_head talih_pass2_manager_work;
 static void talih_pass2_manager_registered(struct callback_head *work);
@@ -3042,7 +3042,7 @@ static int talih_pass2_manager_prefix_ready(void)
 		{ "/mnt", TMPFS_MAGIC }, { "/dev/cpuset", CGROUP_SUPER_MAGIC },
 		{ "/sys", SYSFS_MAGIC },
 	};
-	struct path path;
+	struct path path, create;
 	struct inode *inode;
 	unsigned int i;
 	int ret;
@@ -3084,6 +3084,20 @@ static int talih_pass2_manager_prefix_ready(void)
 		path_put(&path);
 		return -EXDEV;
 	}
+	ret = kern_path("/sys/fs/selinux/create", 0, &create);
+	if (ret) {
+		path_put(&path);
+		return ret;
+	}
+	if (!S_ISREG(d_inode(create.dentry)->i_mode) ||
+	    create.dentry->d_sb->s_magic != SELINUX_MAGIC ||
+	    create.dentry->d_parent != create.mnt->mnt_root ||
+	    create.mnt->mnt_root != create.dentry->d_sb->s_root) {
+		path_put(&create);
+		path_put(&path);
+		return -EXDEV;
+	}
+	talih_pass2_service_create = create;
 	talih_pass2_service_kmsg = path;
 	return 0;
 }
@@ -5014,10 +5028,17 @@ void talih_pass2_note_getcon_open(const char *name, int flags, int result)
 {
 	unsigned int line = talih_pass2_getcon_line();
 
-	if (!line || (strcmp(name, "/proc/thread-self/attr/current") &&
-		      strcmp(name, "/proc/self/task/1/attr/current") &&
-		      strcmp(name, "/proc/self/attr/current") &&
-		      strcmp(name, "/proc/1/attr/current")))
+	if (!line)
+		return;
+	if (!strcmp(name, "/sys/fs/selinux/create")) {
+		pr_info("TALIH_PASS2_DIAG: context create open line=%u flags=%#x result=%d\n",
+			line, flags, result);
+		return;
+	}
+	if (strcmp(name, "/proc/thread-self/attr/current") &&
+	    strcmp(name, "/proc/self/task/1/attr/current") &&
+	    strcmp(name, "/proc/self/attr/current") &&
+	    strcmp(name, "/proc/1/attr/current"))
 		return;
 	pr_info("TALIH_PASS2_DIAG: getcon open line=%u path=%s flags=%#x result=%d\n",
 		line, name, flags, result);
@@ -5074,6 +5095,12 @@ bool talih_pass2_core_file_open(const struct file *file)
 		       path_equal(&file->f_path, &talih_pass2_service_kmsg);
 	if (!(file->f_mode & FMODE_WRITE))
 		return true;
+	/* create 是计算上下文的事务节点，不是策略加载或修改接口。 */
+	if (magic == SELINUX_MAGIC)
+		return task_pid_nr(current) == 1 &&
+		       current->mm == READ_ONCE(talih_pass2_second_mm) &&
+		       path_equal(&file->f_path, &talih_pass2_service_create) &&
+		       (file->f_flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND)) == O_RDWR;
 	if (!strcmp(file->f_path.dentry->d_name.name, "ylog_buffer"))
 		return false;
 	if (magic == CGROUP2_SUPER_MAGIC) {
