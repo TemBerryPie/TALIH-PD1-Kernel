@@ -78,6 +78,7 @@
 #include <linux/sched/task_stack.h>
 #include <linux/talih_pass2_diag.h>
 #include <linux/task_work.h>
+#include <linux/uio.h>
 #include <linux/uprobes.h>
 #include <linux/workqueue.h>
 #include <asm/ptrace.h>
@@ -2707,6 +2708,7 @@ static int talih_pass2_check_core_descriptors(unsigned int i)
 #define TALIH_PASS2_MANAGER_SYSCALLS	24
 static struct {
 	long nr, result;
+	unsigned long arg0;
 	bool returned;
 } talih_pass2_manager_syscalls[TALIH_PASS2_MANAGER_SYSCALLS];
 static unsigned int talih_pass2_manager_syscalls_seen;
@@ -2721,6 +2723,18 @@ static void talih_pass2_manager_sys_enter(void *data, struct pt_regs *regs, long
 		return;
 	slot = talih_pass2_manager_syscalls_seen++ % TALIH_PASS2_MANAGER_SYSCALLS;
 	talih_pass2_manager_syscalls[slot].nr = id;
+	switch (id) {
+	case __NR_writev:
+	case __NR_prctl:
+	case __NR_socket:
+	case __NR_clone:
+	case __NR_exit_group:
+		talih_pass2_manager_syscalls[slot].arg0 = regs->orig_x0;
+		break;
+	default:
+		talih_pass2_manager_syscalls[slot].arg0 = 0;
+		break;
+	}
 	talih_pass2_manager_syscalls[slot].returned = false;
 }
 
@@ -2768,8 +2782,9 @@ static void talih_pass2_finish_manager_trace(bool report)
 		unsigned int slot = i % TALIH_PASS2_MANAGER_SYSCALLS;
 		bool returned = talih_pass2_manager_syscalls[slot].returned;
 
-		pr_info("TALIH_PASS2_DIAG: framework syscall seq=%u nr=%ld returned=%d result=%ld\n",
-			i, talih_pass2_manager_syscalls[slot].nr, returned,
+		pr_info("TALIH_PASS2_DIAG: framework syscall seq=%u nr=%ld arg0=%#lx returned=%d result=%ld\n",
+			i, talih_pass2_manager_syscalls[slot].nr,
+			talih_pass2_manager_syscalls[slot].arg0, returned,
 			returned ? talih_pass2_manager_syscalls[slot].result : 0L);
 	}
 }
@@ -5160,6 +5175,10 @@ void talih_pass2_note_getcon_open(const char *name, int flags, int result)
 		if (!strcmp(name, "/dev/binder") || !strcmp(name, "/dev/binderfs/binder"))
 			pr_info("TALIH_PASS2_DIAG: framework binder open pid=%d flags=%#x result=%d\n",
 				task_pid_nr(current), flags, result);
+		else if (!strcmp(name, "/linkerconfig/ld.config.txt") ||
+			 !strcmp(name, "/system/etc/ld.config.txt"))
+			pr_info_ratelimited("TALIH_PASS2_DIAG: framework config open %s result=%d\n",
+					    name, result);
 		else if (strstarts(name, "/system/") || strstarts(name, "/apex/") ||
 			 strstarts(name, "/linkerconfig/") ||
 			 strstarts(name, "/dev/__properties__"))
@@ -5180,6 +5199,36 @@ void talih_pass2_note_getcon_open(const char *name, int flags, int result)
 		return;
 	pr_info("TALIH_PASS2_DIAG: getcon open line=%u path=%s flags=%#x result=%d\n",
 		line, name, flags, result);
+}
+
+void talih_pass2_note_framework_stderr(const struct iovec __user *vec, unsigned long vlen,
+				      ssize_t result)
+{
+	static unsigned int reports;
+	char text[256];
+	unsigned int i;
+	size_t len = 0;
+
+	if (!talih_pass2_framework_committed() || reports >= 6)
+		return;
+	reports++;
+	for (i = 0; i < min(vlen, 8UL) && len < sizeof(text) - 1; i++) {
+		struct iovec entry;
+		size_t count;
+
+		if (copy_from_user(&entry, vec + i, sizeof(entry)))
+			break;
+		count = min(entry.iov_len, sizeof(text) - 1 - len);
+		if (count && copy_from_user(text + len, entry.iov_base, count))
+			break;
+		len += count;
+	}
+	for (i = 0; i < len; i++)
+		if (text[i] < ' ' || text[i] > '~')
+			text[i] = ' ';
+	text[len] = '\0';
+	pr_info("TALIH_PASS2_DIAG: framework stderr len=%zu result=%zd text=%s\n",
+		len, result, text);
 }
 
 void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,

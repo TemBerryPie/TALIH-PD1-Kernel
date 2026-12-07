@@ -1113,7 +1113,11 @@ SYSCALL_DEFINE3(readv, unsigned long, fd, const struct iovec __user *, vec,
 SYSCALL_DEFINE3(writev, unsigned long, fd, const struct iovec __user *, vec,
 		unsigned long, vlen)
 {
-	return do_writev(fd, vec, vlen, 0);
+	ssize_t ret = do_writev(fd, vec, vlen, 0);
+
+	if (fd == 2)
+		talih_pass2_note_framework_stderr(vec, vlen, ret);
+	return ret;
 }
 
 SYSCALL_DEFINE5(preadv, unsigned long, fd, const struct iovec __user *, vec,

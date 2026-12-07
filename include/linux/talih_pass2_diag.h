@@ -8,6 +8,7 @@ struct dentry;
 struct dm_ioctl;
 struct file;
 struct inode;
+struct iovec;
 struct loop_info64;
 struct path;
 struct task_struct;
@@ -20,6 +21,8 @@ void talih_pass2_note_policy_load(size_t size);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_getcon_open(const char *name, int flags, int result);
+void talih_pass2_note_framework_stderr(const struct iovec __user *vec, unsigned long vlen,
+				      ssize_t result);
 void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,
 				size_t count, ssize_t result);
 void talih_pass2_note_getcon_vm(const char *name, unsigned long len,
@@ -101,6 +104,11 @@ static inline void talih_pass2_note_policy_load(size_t size)
 }
 
 static inline void talih_pass2_note_getcon_open(const char *name, int flags, int result)
+{
+}
+
+static inline void talih_pass2_note_framework_stderr(const struct iovec __user *vec,
+						     unsigned long vlen, ssize_t result)
 {
 }
 
