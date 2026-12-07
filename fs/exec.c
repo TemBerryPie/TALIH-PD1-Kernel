@@ -1956,6 +1956,7 @@ static unsigned long talih_pass2_command;
 static unsigned long talih_pass2_action_sp;
 static unsigned long talih_pass2_result;
 static u32 talih_pass2_followup_tag;
+static bool talih_pass2_sdcard_eexist;
 static bool talih_pass2_followup_result_seen;
 static struct callback_head talih_pass2_check_work;
 static struct callback_head talih_pass2_result_work;
@@ -3235,7 +3236,7 @@ static int talih_pass2_prepare_sdcard(void)
 	return ret;
 }
 
-static int talih_pass2_finish_sdcard(u32 tag)
+static int talih_pass2_finish_sdcard(bool verify)
 {
 	struct path *original = &talih_pass2_sdcard_original;
 	struct path *mnt = &talih_pass2_sdcard_parent;
@@ -3244,7 +3245,7 @@ static int talih_pass2_finish_sdcard(u32 tag)
 	struct path link;
 	int ret = -EIO;
 
-	if (!tag) {
+	if (verify) {
 		ret = talih_pass2_lookup_mnt_child(mnt, "/mnt/sdcard", S_IFLNK, &link);
 		if (!ret) {
 			if (existing && !path_equal(original, &link))
@@ -3805,6 +3806,7 @@ static void talih_pass2_followup_return(u32 tag)
 {
 	const struct talih_pass2_ram_mount *entry = talih_pass2_followup_mount;
 	unsigned int line = talih_pass2_followup_line;
+	bool sdcard_preserved = false;
 
 	pr_info("TALIH_PASS2_DIAG: binder prefix line %u result=%u\n", line, tag);
 	if ((line == TALIH_PASS2_CONNECT_SNAPUSERD || line == TALIH_PASS2_TRADEIN) &&
@@ -3872,10 +3874,16 @@ static void talih_pass2_followup_return(u32 tag)
 				talih_pass2_stop_service(ret);
 		}
 		if (rc_line == 39) {
-			int ret = talih_pass2_finish_sdcard(tag);
+			bool collision = tag && talih_pass2_sdcard_eexist &&
+					 talih_pass2_sdcard_original.dentry;
+			int ret = talih_pass2_finish_sdcard(!tag || collision);
 
 			if (ret)
 				talih_pass2_stop_service(ret);
+			if (collision) {
+				sdcard_preserved = true;
+				pr_info("TALIH_PASS2_DIAG: sdcard expected EEXIST; original link preserved\n");
+			}
 		}
 		if (!tag && rc_line == 44) {
 			int ret = talih_pass2_verify_cd_rom();
@@ -3884,12 +3892,13 @@ static void talih_pass2_followup_return(u32 tag)
 			if (ret)
 				talih_pass2_stop_service(ret);
 		}
-		if (!tag)
+		if (!tag || sdcard_preserved)
 			talih_pass2_tail_next++;
 	}
-	/* 保留可选调优的真实错误，节点和别名则必须成功。 */
-	if (tag && ((line >= 295 && line <= 308 && line != 300) ||
-		    (line >= 567 && line <= 572) || line >= TALIH_PASS2_CONNECT_SNAPUSERD))
+	/* 逐项验证预期的无副作用分支；其他原生错误仍按阶段停车。 */
+	if (tag && !sdcard_preserved && ((line >= 295 && line <= 308 && line != 300) ||
+				       (line >= 567 && line <= 572) ||
+				       line >= TALIH_PASS2_CONNECT_SNAPUSERD))
 		talih_pass2_stop_service(-EIO);
 	if (line == 572) {
 		int ret = talih_pass2_check_init_child("/mnt/vm/early", "/mnt/vm",
@@ -3937,7 +3946,7 @@ static u32 talih_pass2_action_tag(void)
 	return tag;
 }
 
-static void talih_pass2_report_native_error(const char *scope, unsigned int line)
+static bool talih_pass2_report_native_error(const char *scope, unsigned int line)
 {
 	unsigned long result = untagged_addr(talih_pass2_result);
 	struct {
@@ -3949,16 +3958,16 @@ static void talih_pass2_report_native_error(const char *scope, unsigned int line
 	unsigned int i, len;
 
 	if (!talih_pass2_read_user(result, &error, sizeof(error)))
-		return;
+		return false;
 	/* 实装 ResultError：24 字节 libc++ string，随后是原生错误码。 */
 	if (bytes[0] & 1) {
 		len = min_t(unsigned long, error.text[1], sizeof(message) - 1);
 		if (len && !talih_pass2_read_user(error.text[2], message, len))
-			return;
+			return false;
 	} else {
 		len = bytes[0] >> 1;
 		if (len > 22)
-			return;
+			return false;
 		memcpy(message, bytes + 1, len);
 	}
 	for (i = 0; i < len; i++)
@@ -3967,6 +3976,8 @@ static void talih_pass2_report_native_error(const char *scope, unsigned int line
 	message[len] = '\0';
 	pr_info("TALIH_PASS2_DIAG: native %s line=%u code=%d message=%s\n",
 		scope, line, error.code, message);
+	return line == 39 && error.code == EEXIST &&
+	       !strncmp(message, "symlink() failed", sizeof("symlink() failed") - 1);
 }
 
 static void talih_pass2_capture_followup_result(struct callback_head *work)
@@ -3975,13 +3986,17 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 
 	/* 在 ExecuteCommand 析构 Result 前取值，等原生返回后才关门。 */
 	talih_pass2_followup_tag = talih_pass2_action_tag();
+	talih_pass2_sdcard_eexist = false;
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564))
 			talih_pass2_report_native_error("start", line);
 		else if (line >= TALIH_PASS2_TAIL_START &&
-			 line - TALIH_PASS2_TAIL_START < ARRAY_SIZE(talih_pass2_tail_commands))
-			talih_pass2_report_native_error("init tail",
-				talih_pass2_tail_commands[line - TALIH_PASS2_TAIL_START].line);
+			 line - TALIH_PASS2_TAIL_START < ARRAY_SIZE(talih_pass2_tail_commands)) {
+			u32 rc_line = talih_pass2_tail_commands[line - TALIH_PASS2_TAIL_START].line;
+
+			talih_pass2_sdcard_eexist = talih_pass2_report_native_error("init tail",
+										  rc_line);
+		}
 	}
 	talih_pass2_followup_result_seen = true;
 }
