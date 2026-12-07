@@ -2159,6 +2159,7 @@ static void talih_pass2_finish_manager(int result);
 static const struct talih_pass2_ram_mount *talih_pass2_followup_mount;
 static struct path talih_pass2_mount_target, talih_pass2_restorecon_root;
 static struct path talih_pass2_vm_root, talih_pass2_stune_root;
+static struct path talih_pass2_sdcard_parent, talih_pass2_sdcard_original;
 static unsigned int talih_pass2_tail_next;
 static bool talih_pass2_mount_used;
 static bool talih_pass2_tmp_mounted, talih_pass2_config_mounted, talih_pass2_binder_mounted;
@@ -3163,6 +3164,123 @@ static int talih_pass2_prepare_vm(u32 line)
 	return talih_pass2_check_init_child("/mnt/vm/early", "/mnt/vm", TMPFS_MAGIC, 0);
 }
 
+static int talih_pass2_get_tail_mnt(struct path *mnt)
+{
+	int ret = kern_path("/mnt", LOOKUP_DIRECTORY, mnt);
+
+	if (!ret && (mnt->dentry != mnt->mnt_root || mnt->dentry->d_sb->s_magic != TMPFS_MAGIC ||
+		     __mnt_is_readonly(mnt->mnt))) {
+		path_put(mnt);
+		ret = -EXDEV;
+	}
+	return ret;
+}
+
+static int talih_pass2_lookup_mnt_child(const struct path *mnt, const char *name,
+				       umode_t type, struct path *child)
+{
+	int ret = kern_path(name, 0, child);
+
+	if (!ret && (child->mnt != mnt->mnt || child->dentry->d_parent != mnt->dentry ||
+		     (d_inode(child->dentry)->i_mode & S_IFMT) != type)) {
+		path_put(child);
+		ret = -EXDEV;
+	}
+	return ret;
+}
+
+/* 取链接本身的文本，不跟随到存储挂载。 */
+static int talih_pass2_check_sdcard_text(const struct path *link, const char *expected)
+{
+	DEFINE_DELAYED_CALL(done);
+	const char *text = vfs_get_link(link->dentry, &done);
+	int ret;
+
+	if (IS_ERR(text))
+		ret = PTR_ERR(text);
+	else
+		ret = text && !strcmp(text, expected) ? 0 : -EXDEV;
+	do_delayed_call(&done);
+	return ret;
+}
+
+/* 主 RC L349 的多用户别名优先于原厂的兼容链接。 */
+static const char talih_pass2_sdcard_target[] = "/storage/self/primary";
+
+static int talih_pass2_prepare_sdcard(void)
+{
+	struct path mnt, link;
+	bool existing;
+	int ret = talih_pass2_get_tail_mnt(&mnt);
+
+	if (ret)
+		return ret;
+	ret = talih_pass2_lookup_mnt_child(&mnt, "/mnt/sdcard", S_IFLNK, &link);
+	existing = !ret;
+	if (existing) {
+		ret = talih_pass2_check_sdcard_text(&link, talih_pass2_sdcard_target);
+		if (!ret)
+			talih_pass2_sdcard_original = link;
+		else
+			path_put(&link);
+	} else if (ret == -ENOENT) {
+		ret = 0;
+	}
+	pr_info("TALIH_PASS2_DIAG: sdcard link prerequisite existing=%d result=%d\n",
+		existing, ret);
+	if (!ret)
+		talih_pass2_sdcard_parent = mnt;
+	else
+		path_put(&mnt);
+	return ret;
+}
+
+static int talih_pass2_finish_sdcard(u32 tag)
+{
+	struct path *original = &talih_pass2_sdcard_original;
+	struct path *mnt = &talih_pass2_sdcard_parent;
+	bool existing = original->dentry != NULL;
+	const char *target = existing ? talih_pass2_sdcard_target : "/sdcard";
+	struct path link;
+	int ret = -EIO;
+
+	if (!tag) {
+		ret = talih_pass2_lookup_mnt_child(mnt, "/mnt/sdcard", S_IFLNK, &link);
+		if (!ret) {
+			if (existing && !path_equal(original, &link))
+				ret = -EXDEV;
+			else
+				ret = talih_pass2_check_sdcard_text(&link, target);
+			path_put(&link);
+		}
+	}
+	if (existing)
+		path_put(original);
+	path_put(mnt);
+	pr_info("TALIH_PASS2_DIAG: sdcard link boundary existing=%d result=%d\n", existing, ret);
+	return ret;
+}
+
+static int talih_pass2_verify_cd_rom(void)
+{
+	struct path mnt, dir;
+	int ret = talih_pass2_get_tail_mnt(&mnt);
+
+	if (ret)
+		return ret;
+	ret = talih_pass2_lookup_mnt_child(&mnt, "/mnt/cd-rom", S_IFDIR, &dir);
+	if (!ret) {
+		struct inode *inode = d_inode(dir.dentry);
+
+		if (i_uid_read(inode) != 1000 || i_gid_read(inode) != 1000 ||
+		    (inode->i_mode & S_IALLUGO))
+			ret = -EXDEV;
+		path_put(&dir);
+	}
+	path_put(&mnt);
+	return ret;
+}
+
 /* 只观察 PID 1 的 procfs 对象，不运行原生命令或打开节点。 */
 static void talih_pass2_report_lk_env(void)
 {
@@ -3232,7 +3350,7 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 		return talih_pass2_check_init_child("/dev/stune/io/tasks", "/dev/stune/io",
 						    CGROUP_SUPER_MAGIC, S_IFREG);
 	case 39:
-		return talih_pass2_check_init_child("/mnt/sdcard", "/mnt", TMPFS_MAGIC, 0);
+		return talih_pass2_prepare_sdcard();
 	case 44:
 		return talih_pass2_check_init_child("/mnt/cd-rom", "/mnt", TMPFS_MAGIC, 0);
 	default:
@@ -3750,6 +3868,19 @@ static void talih_pass2_followup_return(u32 tag)
 			int ret = talih_pass2_verify_stune_io();
 
 			pr_info("TALIH_PASS2_DIAG: stune io boundary=%d\n", ret);
+			if (ret)
+				talih_pass2_stop_service(ret);
+		}
+		if (rc_line == 39) {
+			int ret = talih_pass2_finish_sdcard(tag);
+
+			if (ret)
+				talih_pass2_stop_service(ret);
+		}
+		if (!tag && rc_line == 44) {
+			int ret = talih_pass2_verify_cd_rom();
+
+			pr_info("TALIH_PASS2_DIAG: cd-rom directory boundary=%d\n", ret);
 			if (ret)
 				talih_pass2_stop_service(ret);
 		}
