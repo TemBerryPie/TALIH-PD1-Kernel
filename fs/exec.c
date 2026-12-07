@@ -69,8 +69,10 @@
 #endif
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 #include <linux/android/binder.h>
+#include <linux/cgroup.h>
 #include <linux/completion.h>
 #include <linux/dm-ioctl.h>
+#include <linux/kernfs.h>
 #include <linux/loop.h>
 #include <linux/magic.h>
 #include <linux/major.h>
@@ -2152,7 +2154,7 @@ static void talih_pass2_finish_manager(int result);
 
 static const struct talih_pass2_ram_mount *talih_pass2_followup_mount;
 static struct path talih_pass2_mount_target, talih_pass2_restorecon_root;
-static struct path talih_pass2_vm_root;
+static struct path talih_pass2_vm_root, talih_pass2_stune_root;
 static unsigned int talih_pass2_tail_next;
 static bool talih_pass2_mount_used;
 static bool talih_pass2_tmp_mounted, talih_pass2_config_mounted, talih_pass2_binder_mounted;
@@ -3002,6 +3004,151 @@ out:
 	return ret;
 }
 
+#define TALIH_PASS2_STUNE_PATH "/dev/stune"
+#define TALIH_PASS2_STUNE_FLAGS (MS_NOSUID | MS_NODEV | MS_NOEXEC)
+
+static bool talih_pass2_is_stune_root(const struct path *path)
+{
+#if defined(CONFIG_CGROUPS) && defined(CONFIG_SCHED_TUNE)
+	const unsigned int flags = MNT_NOSUID | MNT_NODEV | MNT_NOEXEC;
+	struct super_block *sb = path->dentry->d_sb;
+	struct kernfs_root *root;
+	struct cgroup *cgrp;
+
+	if (sb->s_magic != CGROUP_SUPER_MAGIC || path->dentry != path->mnt->mnt_root ||
+	    path->dentry != sb->s_root || (path->mnt->mnt_flags & flags) != flags ||
+	    __mnt_is_readonly(path->mnt))
+		return false;
+	root = kernfs_root_from_sb(sb);
+	cgrp = root->kn->priv;
+	return READ_ONCE(cgrp->root->subsys_mask) == BIT(schedtune_cgrp_id);
+#else
+	return false;
+#endif
+}
+
+static int talih_pass2_create_stune(const struct path *dev)
+{
+	struct path parent, target;
+	struct dentry *dentry;
+	umode_t mode = 0755 & ~current_umask();
+	char *options;
+	int ret;
+
+	options = (char *)get_zeroed_page(GFP_KERNEL);
+	if (!options)
+		return -ENOMEM;
+	memcpy(options, "schedtune", sizeof("schedtune"));
+	dentry = kern_path_create(AT_FDCWD, TALIH_PASS2_STUNE_PATH, &parent, LOOKUP_DIRECTORY);
+	if (IS_ERR(dentry)) {
+		ret = PTR_ERR(dentry);
+		goto out;
+	}
+	ret = -EXDEV;
+	if (path_equal(&parent, dev) && dentry->d_parent == dev->dentry) {
+		ret = security_path_mkdir(&parent, dentry, mode);
+		if (!ret)
+			ret = vfs_mkdir2(parent.mnt, d_inode(parent.dentry), dentry, mode);
+	}
+	if (!ret) {
+		target.mnt = parent.mnt;
+		target.dentry = dentry;
+		path_get(&target);
+	}
+	done_path_create(&parent, dentry);
+	pr_info("TALIH_PASS2_DIAG: stune mkdir=%d\n", ret);
+	if (!ret) {
+		ret = path_mount("none", &target, "cgroup", TALIH_PASS2_STUNE_FLAGS, options);
+		path_put(&target);
+		pr_info("TALIH_PASS2_DIAG: stune cgroup mount=%d\n", ret);
+	}
+out:
+	free_page((unsigned long)options);
+	return ret;
+}
+
+/* 仅本诊断底座补足旧 vendor 的真实控制器；不替换 A16 的 cgroup 配置。 */
+static int talih_pass2_setup_stune(void)
+{
+	struct path dev, stune;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_CGROUPS) || !IS_ENABLED(CONFIG_SCHED_TUNE))
+		return -EOPNOTSUPP;
+	ret = kern_path("/dev", LOOKUP_DIRECTORY, &dev);
+	if (ret)
+		return ret;
+	if (dev.dentry != dev.mnt->mnt_root || dev.dentry->d_sb->s_magic != TMPFS_MAGIC ||
+	    __mnt_is_readonly(dev.mnt)) {
+		ret = -EXDEV;
+		goto out;
+	}
+	ret = kern_path(TALIH_PASS2_STUNE_PATH, 0, &stune);
+	if (ret == -ENOENT) {
+		ret = talih_pass2_create_stune(&dev);
+		if (!ret)
+			ret = kern_path(TALIH_PASS2_STUNE_PATH, 0, &stune);
+	}
+	if (!ret) {
+		if (stune.mnt == dev.mnt || !talih_pass2_is_stune_root(&stune)) {
+			path_put(&stune);
+			ret = -EXDEV;
+		} else {
+			talih_pass2_stune_root = stune;
+		}
+	}
+out:
+	path_put(&dev);
+	return ret;
+}
+
+static int talih_pass2_check_stune_root(void)
+{
+	struct path path;
+	int ret = kern_path(TALIH_PASS2_STUNE_PATH, 0, &path);
+
+	if (!ret) {
+		if (!path_equal(&path, &talih_pass2_stune_root) ||
+		    !talih_pass2_is_stune_root(&path))
+			ret = -EXDEV;
+		path_put(&path);
+	}
+	return ret;
+}
+
+static int talih_pass2_verify_stune_io(void)
+{
+	struct path group, tasks;
+	struct inode *inode;
+	int ret;
+
+	ret = talih_pass2_check_stune_root();
+	if (ret)
+		return ret;
+	ret = kern_path("/dev/stune/io", 0, &group);
+	if (ret)
+		return ret;
+	inode = d_inode(group.dentry);
+	if (group.mnt != talih_pass2_stune_root.mnt ||
+	    group.dentry->d_parent != talih_pass2_stune_root.dentry ||
+	    !S_ISDIR(inode->i_mode) || i_uid_read(inode) != 1000 || i_gid_read(inode) != 1000) {
+		ret = -EXDEV;
+		goto out;
+	}
+	ret = kern_path("/dev/stune/io/tasks", 0, &tasks);
+	if (!ret) {
+		inode = d_inode(tasks.dentry);
+		if (tasks.mnt != group.mnt || tasks.dentry->d_parent != group.dentry ||
+		    !S_ISREG(inode->i_mode) || (inode->i_mode & S_IALLUGO) != 0666 ||
+		    i_uid_read(inode) != 1000 || i_gid_read(inode) != 1000)
+			ret = -EXDEV;
+		path_put(&tasks);
+	}
+out:
+	path_put(&group);
+	return ret;
+}
+
 static int talih_pass2_prepare_vm(u32 line)
 {
 	struct path path;
@@ -3029,6 +3176,7 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 	const struct talih_pass2_rc_profile *vendor =
 		&talih_pass2_rc_profiles[TALIH_PASS2_VENDOR_HW];
 	unsigned int i = talih_pass2_tail_next;
+	u32 line;
 	int ret;
 
 	if (i >= ARRAY_SIZE(talih_pass2_tail_commands) || subcontext != (i != 0) ||
@@ -3036,7 +3184,13 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 				 i ? vendor->path : TALIH_PASS2_INIT_USB_RC))
 		return -ECANCELED;
 	*id = TALIH_PASS2_TAIL_START + i;
-	switch (talih_pass2_tail_commands[i].line) {
+	line = talih_pass2_tail_commands[i].line;
+	if (line >= 33 && line <= 36) {
+		ret = talih_pass2_check_stune_root();
+		if (ret)
+			return ret;
+	}
+	switch (line) {
 	case 29:
 		return talih_pass2_verify_rc(TALIH_PASS2_INIT_USB_RC, 5932, 0x69cc9c11);
 	case 31:
@@ -3560,12 +3714,20 @@ static void talih_pass2_followup_return(u32 tag)
 		talih_pass2_stop_service(-ETIMEDOUT);
 	if (line >= TALIH_PASS2_TAIL_START) {
 		unsigned int i = line - TALIH_PASS2_TAIL_START;
+		u32 rc_line;
 
 		if (i != talih_pass2_tail_next || i >= ARRAY_SIZE(talih_pass2_tail_commands))
 			talih_pass2_stop_service(-EIO);
+		rc_line = talih_pass2_tail_commands[i].line;
 		pr_info("TALIH_PASS2_DIAG: init tail returned file=%s line=%u result=%u\n",
-			i ? "init.mt6771.rc" : "init.usb.rc",
-			talih_pass2_tail_commands[i].line, tag);
+			i ? "init.mt6771.rc" : "init.usb.rc", rc_line, tag);
+		if (!tag && rc_line == 36) {
+			int ret = talih_pass2_verify_stune_io();
+
+			pr_info("TALIH_PASS2_DIAG: stune io boundary=%d\n", ret);
+			if (ret)
+				talih_pass2_stop_service(ret);
+		}
 		if (!tag)
 			talih_pass2_tail_next++;
 	}
@@ -3619,7 +3781,7 @@ static u32 talih_pass2_action_tag(void)
 	return tag;
 }
 
-static void talih_pass2_report_start_error(void)
+static void talih_pass2_report_native_error(const char *scope, unsigned int line)
 {
 	unsigned long result = untagged_addr(talih_pass2_result);
 	struct {
@@ -3647,8 +3809,8 @@ static void talih_pass2_report_start_error(void)
 		if (message[i] < ' ' || message[i] > '~')
 			message[i] = '?';
 	message[len] = '\0';
-	pr_info("TALIH_PASS2_DIAG: native start line=%u code=%d message=%s\n",
-		talih_pass2_followup_line, error.code, message);
+	pr_info("TALIH_PASS2_DIAG: native %s line=%u code=%d message=%s\n",
+		scope, line, error.code, message);
 }
 
 static void talih_pass2_capture_followup_result(struct callback_head *work)
@@ -3657,9 +3819,14 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 
 	/* 在 ExecuteCommand 析构 Result 前取值，等原生返回后才关门。 */
 	talih_pass2_followup_tag = talih_pass2_action_tag();
-	if (talih_pass2_followup_tag &&
-	    (line == 552 || line == 559 || (line >= 562 && line <= 564)))
-		talih_pass2_report_start_error();
+	if (talih_pass2_followup_tag) {
+		if (line == 552 || line == 559 || (line >= 562 && line <= 564))
+			talih_pass2_report_native_error("start", line);
+		else if (line >= TALIH_PASS2_TAIL_START &&
+			 line - TALIH_PASS2_TAIL_START < ARRAY_SIZE(talih_pass2_tail_commands))
+			talih_pass2_report_native_error("init tail",
+				talih_pass2_tail_commands[line - TALIH_PASS2_TAIL_START].line);
+	}
 	talih_pass2_followup_result_seen = true;
 }
 
@@ -3678,6 +3845,15 @@ static void talih_pass2_action_return(struct callback_head *work)
 		if (tag) {
 			talih_pass2_report_mounts();
 			talih_pass2_stop(-ECANCELED);
+		}
+		if (!step) {
+			int ret = talih_pass2_setup_stune();
+
+			pr_info("TALIH_PASS2_DIAG: stune hierarchy boundary=%d\n", ret);
+			if (ret) {
+				talih_pass2_report_mounts();
+				talih_pass2_stop(ret);
+			}
 		}
 	} else {
 		const struct talih_pass2_rc_command *entry;

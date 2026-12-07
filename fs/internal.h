@@ -61,6 +61,8 @@ extern int vfs_path_lookup(struct dentry *, struct vfsmount *,
  */
 extern void *copy_mount_options(const void __user *);
 extern char *copy_mount_string(const void __user *);
+extern int path_mount(const char *dev_name, struct path *path,
+		      const char *type_page, unsigned long flags, void *data_page);
 
 extern struct vfsmount *lookup_mnt(const struct path *);
 extern int finish_automount(struct vfsmount *, struct path *);
