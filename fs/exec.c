@@ -2064,12 +2064,13 @@ static struct talih_pass2_core_state {
 	bool enabled, committed;
 } talih_pass2_core_states[ARRAY_SIZE(talih_pass2_core_images)];
 static struct path talih_pass2_framework_binder, talih_pass2_manager_binder;
-static struct path talih_pass2_service_kmsg;
+static struct path talih_pass2_manager_access, talih_pass2_service_kmsg;
 static struct path talih_pass2_service_cgroup, talih_pass2_service_create;
 static DECLARE_COMPLETION(talih_pass2_core_park);
 static struct callback_head talih_pass2_manager_work;
 static unsigned long talih_pass2_manager_clone_claimed;
-static void talih_pass2_manager_registered(struct callback_head *work);
+static bool talih_pass2_manager_ctx_registered;
+static void talih_pass2_manager_looper_done(struct callback_head *work);
 
 static const struct talih_pass2_ram_mount *talih_pass2_followup_mount;
 static struct path talih_pass2_mount_target, talih_pass2_restorecon_root;
@@ -4831,7 +4832,7 @@ static int talih_pass2_arm_second_stage(struct file *file)
 	init_task_work(&talih_pass2_queue_work, talih_pass2_report_action_queue);
 	init_task_work(&talih_pass2_shutdown_work, talih_pass2_block_native_shutdown);
 	init_task_work(&talih_pass2_core_reap_work, talih_pass2_block_core_reap);
-	init_task_work(&talih_pass2_manager_work, talih_pass2_manager_registered);
+	init_task_work(&talih_pass2_manager_work, talih_pass2_manager_looper_done);
 	WRITE_ONCE(talih_pass2_second_mm, mm);
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_action_probes); i++) {
 		struct talih_pass2_probe *probe = &talih_pass2_action_probes[i];
@@ -5185,6 +5186,19 @@ static bool talih_pass2_framework_file(const struct file *file)
 	       path_equal(&file->f_path, &talih_pass2_manager_binder);
 }
 
+static bool talih_pass2_framework_access(const struct file *file)
+{
+	return talih_pass2_framework_committed() &&
+	       path_equal(&file->f_path, &talih_pass2_manager_access);
+}
+
+bool talih_pass2_framework_looper(const struct file *file)
+{
+	return talih_pass2_framework_file(file) &&
+	       READ_ONCE(talih_pass2_manager_ctx_registered) &&
+	       READ_ONCE(talih_pass2_followup_line) == 562;
+}
+
 void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result)
 {
 	const struct path *expected = &talih_pass2_manager_binder;
@@ -5224,6 +5238,9 @@ void talih_pass2_note_getcon_open(const char *name, int flags, int result)
 		if (!strcmp(name, "/dev/binder") || !strcmp(name, "/dev/binderfs/binder"))
 			pr_info("TALIH_PASS2_DIAG: framework binder open pid=%d flags=%#x result=%d\n",
 				task_pid_nr(current), flags, result);
+		else if (!strcmp(name, "/sys/fs/selinux/access"))
+			pr_info_ratelimited("TALIH_PASS2_DIAG: framework access open flags=%#x result=%d\n",
+					    flags, result);
 		else if (!strcmp(name, "/linkerconfig/ld.config.txt") ||
 			 !strcmp(name, "/system/etc/ld.config.txt"))
 			pr_info_ratelimited("TALIH_PASS2_DIAG: framework config open %s result=%d\n",
@@ -5286,6 +5303,10 @@ void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,
 	unsigned int line = talih_pass2_getcon_line();
 	const struct dentry *dentry = file->f_path.dentry;
 
+	if (talih_pass2_framework_access(file)) {
+		pr_info_ratelimited("TALIH_PASS2_DIAG: framework access read result=%zd\n", result);
+		return;
+	}
 	/* 只记录实际读的长度和返回值，不转储上下文或用户缓冲区。 */
 	if (!line || dentry->d_sb->s_magic != PROC_SUPER_MAGIC ||
 	    strcmp(dentry->d_name.name, "current") || strcmp(dentry->d_parent->d_name.name, "attr"))
@@ -5352,6 +5373,8 @@ bool talih_pass2_core_file_open(const struct file *file)
 
 bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd)
 {
+	if (cmd == BINDER_WRITE_READ)
+		return talih_pass2_framework_looper(file);
 	if (!talih_pass2_framework_file(file))
 		return false;
 	return cmd == BINDER_VERSION || cmd == BINDER_SET_MAX_THREADS ||
@@ -5376,7 +5399,8 @@ bool talih_pass2_volatile_inode(const struct inode *inode)
 
 	/* may_open 先核 inode，具体挂载路径仍由 file_open 核验。 */
 	if (talih_pass2_framework_committed() &&
-	    inode == d_inode(talih_pass2_framework_binder.dentry))
+	    (inode == d_inode(talih_pass2_framework_binder.dentry) ||
+	     inode == d_inode(talih_pass2_manager_access.dentry)))
 		return true;
 	return magic == SOCKFS_MAGIC || magic == PIPEFS_MAGIC || magic == ANON_INODE_FS_MAGIC ||
 	       (talih_pass2_bssl_current() >= 0 &&
@@ -5390,6 +5414,9 @@ bool talih_pass2_volatile_file(const struct file *file, bool write, bool open)
 
 	if (talih_pass2_framework_file(file))
 		return true;
+	if (talih_pass2_framework_access(file))
+		return !open ||
+		       (file->f_flags & (O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND)) == O_RDWR;
 	if (S_ISBLK(inode->i_mode))
 		return false;
 	if (S_ISCHR(inode->i_mode)) {
@@ -5500,7 +5527,7 @@ bool talih_pass2_apex_xml_file(const struct file *file)
 	return true;
 }
 
-static void talih_pass2_manager_registered(struct callback_head *work)
+static void talih_pass2_manager_looper_done(struct callback_head *work)
 {
 	struct talih_pass2_core_state *state = &talih_pass2_core_states[TALIH_PASS2_MANAGER];
 
@@ -5531,6 +5558,16 @@ void talih_pass2_note_framework_ioctl(const struct file *file, unsigned int cmd,
 		return;
 	pr_info("TALIH_PASS2_DIAG: framework context manager pid=%d cmd=%#x result=%d\n",
 		task_pid_nr(current), cmd, result);
+	if (!result)
+		WRITE_ONCE(talih_pass2_manager_ctx_registered, true);
+}
+
+void talih_pass2_note_framework_looper(const struct file *file, const char *name, int result)
+{
+	if (!talih_pass2_framework_looper(file) || !name || strcmp(name, "binder"))
+		return;
+	pr_info("TALIH_PASS2_DIAG: framework binder looper pid=%d result=%d\n",
+		task_pid_nr(current), result);
 	if (!result && task_work_add(current, &talih_pass2_manager_work, true))
 		talih_pass2_stop_service(-EIO);
 }
@@ -6012,6 +6049,25 @@ out:
 	return ret;
 }
 
+static int talih_pass2_pin_manager_access(void)
+{
+	struct path path;
+	int ret;
+
+	ret = kern_path("/sys/fs/selinux/access", 0, &path);
+	if (ret)
+		return ret;
+	if (!S_ISREG(d_inode(path.dentry)->i_mode) ||
+	    path.dentry->d_sb != talih_pass2_service_create.dentry->d_sb ||
+	    path.dentry->d_parent != path.mnt->mnt_root ||
+	    path.mnt->mnt_root != path.dentry->d_sb->s_root) {
+		path_put(&path);
+		return -EXDEV;
+	}
+	talih_pass2_manager_access = path;
+	return 0;
+}
+
 static void talih_pass2_commit_core(unsigned int i, int ret)
 {
 	struct talih_pass2_core_state *state = &talih_pass2_core_states[i];
@@ -6020,8 +6076,15 @@ static void talih_pass2_commit_core(unsigned int i, int ret)
 	if (ret >= 0)
 		ret = talih_pass2_check_service_context(current->mm, image->interpreter,
 							image->domain);
-	if (!ret && i == TALIH_PASS2_MANAGER)
+	if (!ret && i == TALIH_PASS2_MANAGER) {
+		ret = talih_pass2_pin_manager_access();
+		pr_info("TALIH_PASS2_DIAG: framework access view result=%d\n", ret);
+	}
+	if (!ret && i == TALIH_PASS2_MANAGER) {
 		ret = talih_pass2_pin_manager_binder();
+		if (ret)
+			path_put(&talih_pass2_manager_access);
+	}
 	if (!ret) {
 		WRITE_ONCE(state->committed, true);
 		pr_info("TALIH_PASS2_DIAG: core service %s exec committed pid=%d\n",

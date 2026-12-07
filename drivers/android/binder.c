@@ -4340,9 +4340,9 @@ err_invalid_target_handle:
 }
 
 static int binder_thread_write(struct binder_proc *proc,
-			struct binder_thread *thread,
-			binder_uintptr_t binder_buffer, size_t size,
-			binder_size_t *consumed)
+				struct binder_thread *thread,
+				binder_uintptr_t binder_buffer, size_t size,
+				binder_size_t *consumed, bool looper_only)
 {
 	uint32_t cmd;
 	struct binder_context *context = proc->context;
@@ -4355,6 +4355,9 @@ static int binder_thread_write(struct binder_proc *proc,
 
 		if (get_user(cmd, (uint32_t __user *)ptr))
 			return -EFAULT;
+		/* 核对实际分派的命令，不再读取用户缓冲。 */
+		if (looper_only && cmd != BC_ENTER_LOOPER)
+			return -EPERM;
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
 		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
@@ -5549,6 +5552,7 @@ static int binder_ioctl_write_read(struct file *filp,
 	unsigned int size = _IOC_SIZE(cmd);
 	void __user *ubuf = (void __user *)arg;
 	struct binder_write_read bwr;
+	bool looper_only = talih_pass2_framework_looper(filp);
 
 	if (size != sizeof(struct binder_write_read)) {
 		ret = -EINVAL;
@@ -5556,6 +5560,14 @@ static int binder_ioctl_write_read(struct file *filp,
 	}
 	if (copy_from_user(&bwr, ubuf, sizeof(bwr))) {
 		ret = -EFAULT;
+		goto out;
+	}
+	if (looper_only &&
+	    (bwr.write_size != sizeof(u32) || bwr.write_consumed ||
+	     bwr.read_size || bwr.read_consumed ||
+	     (thread->looper & (BINDER_LOOPER_STATE_ENTERED | BINDER_LOOPER_STATE_REGISTERED |
+			       BINDER_LOOPER_STATE_INVALID | BINDER_LOOPER_STATE_EXITED)))) {
+		ret = -EPERM;
 		goto out;
 	}
 	binder_debug(BINDER_DEBUG_READ_WRITE,
@@ -5568,7 +5580,7 @@ static int binder_ioctl_write_read(struct file *filp,
 		ret = binder_thread_write(proc, thread,
 					  bwr.write_buffer,
 					  bwr.write_size,
-					  &bwr.write_consumed);
+					  &bwr.write_consumed, looper_only);
 		trace_binder_write_done(ret);
 		if (ret < 0) {
 			bwr.read_consumed = 0;
@@ -5598,11 +5610,20 @@ static int binder_ioctl_write_read(struct file *filp,
 		     proc->pid, thread->pid,
 		     (u64)bwr.write_consumed, (u64)bwr.write_size,
 		     (u64)bwr.read_consumed, (u64)bwr.read_size);
+	if (looper_only &&
+	    (bwr.write_consumed != sizeof(u32) ||
+	     !(thread->looper & BINDER_LOOPER_STATE_ENTERED) ||
+	     (thread->looper & BINDER_LOOPER_STATE_INVALID))) {
+		ret = -EIO;
+		goto out;
+	}
 	if (copy_to_user(ubuf, &bwr, sizeof(bwr))) {
 		ret = -EFAULT;
 		goto out;
 	}
 out:
+	if (looper_only)
+		talih_pass2_note_framework_looper(filp, proc->context->name, ret);
 	return ret;
 }
 
