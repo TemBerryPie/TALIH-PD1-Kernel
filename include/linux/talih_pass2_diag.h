@@ -31,6 +31,8 @@ bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd);
 void talih_pass2_note_framework_mmap(const struct file *file, int result);
 void talih_pass2_note_framework_ioctl(const struct file *file, unsigned int cmd,
 				      const char *name, int result);
+bool talih_pass2_allow_framework_thread(unsigned long flags);
+bool talih_pass2_framework_worker(void);
 bool talih_pass2_volatile_scope(void);
 bool talih_pass2_volatile_dentry(const struct dentry *dentry);
 bool talih_pass2_volatile_inode(const struct inode *inode);
@@ -139,6 +141,16 @@ static inline void talih_pass2_note_framework_mmap(const struct file *file, int 
 static inline void talih_pass2_note_framework_ioctl(const struct file *file, unsigned int cmd,
 						    const char *name, int result)
 {
+}
+
+static inline bool talih_pass2_allow_framework_thread(unsigned long flags)
+{
+	return false;
+}
+
+static inline bool talih_pass2_framework_worker(void)
+{
+	return false;
 }
 
 static inline bool talih_pass2_volatile_scope(void)

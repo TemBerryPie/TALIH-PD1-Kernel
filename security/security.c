@@ -1079,7 +1079,8 @@ int security_file_open(struct file *file, const struct cred *cred)
 
 int security_task_alloc(struct task_struct *task, unsigned long clone_flags)
 {
-	if (talih_pass2_volatile_scope() || talih_pass2_linker_scope() ||
+	if ((talih_pass2_volatile_scope() && !talih_pass2_allow_framework_thread(clone_flags)) ||
+	    talih_pass2_linker_scope() ||
 	    (!(clone_flags & CLONE_THREAD) && talih_pass2_apexd_scope()))
 		return -EPERM;
 	return call_int_hook(task_alloc, 0, task, clone_flags);

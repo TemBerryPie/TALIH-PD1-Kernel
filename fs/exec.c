@@ -2067,6 +2067,7 @@ static struct path talih_pass2_framework_binder, talih_pass2_service_kmsg;
 static struct path talih_pass2_service_cgroup, talih_pass2_service_create;
 static DECLARE_COMPLETION(talih_pass2_core_park);
 static struct callback_head talih_pass2_manager_work;
+static unsigned long talih_pass2_manager_clone_claimed;
 static void talih_pass2_manager_registered(struct callback_head *work);
 
 static const struct talih_pass2_ram_mount *talih_pass2_followup_mount;
@@ -2749,6 +2750,9 @@ static void talih_pass2_manager_sys_exit(void *data, struct pt_regs *regs, long 
 		return;
 	talih_pass2_manager_syscalls[slot].result = result;
 	talih_pass2_manager_syscalls[slot].returned = true;
+	if (talih_pass2_manager_syscalls[slot].nr == __NR_clone)
+		pr_info_ratelimited("TALIH_PASS2_DIAG: framework clone flags=%#lx result=%ld\n",
+				    talih_pass2_manager_syscalls[slot].arg0, result);
 }
 
 static int talih_pass2_arm_manager_trace(void)
@@ -5149,6 +5153,31 @@ static bool talih_pass2_framework_committed(void)
 	       READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].committed);
 }
 
+bool talih_pass2_framework_worker(void)
+{
+	struct task_struct *owner = READ_ONCE(talih_pass2_core_states[TALIH_PASS2_MANAGER].task);
+
+	/* 认领 exec 时持有 owner 引用；线程共享原生 group_leader。 */
+	return owner && current != owner && current->group_leader == owner;
+}
+
+bool talih_pass2_allow_framework_thread(unsigned long flags)
+{
+	const unsigned long pthread_flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND |
+		CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
+		CLONE_CHILD_CLEARTID;
+	bool allowed;
+
+	if (!talih_pass2_framework_committed() ||
+	    READ_ONCE(talih_pass2_followup_line) != 562)
+		return false;
+	allowed = flags == pthread_flags &&
+		  !test_and_set_bit(0, &talih_pass2_manager_clone_claimed);
+	pr_info_ratelimited("TALIH_PASS2_DIAG: framework pthread flags=%#lx admitted=%d\n",
+			    flags, allowed);
+	return allowed;
+}
+
 static bool talih_pass2_framework_file(const struct file *file)
 {
 	return talih_pass2_framework_committed() &&
@@ -5312,7 +5341,7 @@ bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd)
 bool talih_pass2_volatile_scope(void)
 {
 	return current == READ_ONCE(talih_pass2_prng_task) || talih_pass2_bssl_current() >= 0 ||
-	       talih_pass2_framework_task();
+	       talih_pass2_framework_task() || talih_pass2_framework_worker();
 }
 
 bool talih_pass2_volatile_dentry(const struct dentry *dentry)
@@ -6076,6 +6105,8 @@ static int talih_pass2_check_service_exec(struct linux_binprm *bprm)
 	static const char apexd[] = "/system/bin/apexd\0--bootstrap";
 	bool child;
 
+	if (talih_pass2_framework_task() || talih_pass2_framework_worker())
+		return -EPERM;
 	if (!talih_pass2_service_window())
 		return 0;
 

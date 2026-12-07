@@ -5893,6 +5893,8 @@ static int binder_mmap(struct file *filp, struct vm_area_struct *vma)
 	struct binder_proc *proc = filp->private_data;
 	const char *failure_string;
 
+	if (talih_pass2_framework_worker())
+		return -EPERM;
 	if (proc->tsk != current->group_leader) {
 		ret = -EINVAL;
 		goto out;
