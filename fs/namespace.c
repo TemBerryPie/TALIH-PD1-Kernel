@@ -27,6 +27,10 @@
 #include <linux/task_work.h>
 #include <linux/talih_pass2_diag.h>
 #include <linux/sched/task.h>
+#ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+#include <linux/sched/debug.h>
+#include <linux/workqueue.h>
+#endif
 #if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)
 #include <linux/susfs_def.h>
 #endif
@@ -2752,6 +2756,65 @@ static int do_new_mount(struct path *path, const char *fstype, int sb_flags,
 		mntput(mnt);
 	return err;
 }
+
+#ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+struct talih_pass2_stune_watch {
+	struct delayed_work work;
+	struct task_struct *task;
+	const char *stage;
+};
+
+static void talih_pass2_stune_timeout(struct work_struct *work)
+{
+	struct talih_pass2_stune_watch *watch;
+	unsigned long state;
+
+	watch = container_of(to_delayed_work(work), struct talih_pass2_stune_watch, work);
+	state = READ_ONCE(watch->task->state);
+	pr_emerg("TALIH_PASS2_DIAG: stune mount waiting at %s pid=%d state=%#lx\n",
+		 READ_ONCE(watch->stage), task_pid_nr(watch->task), state);
+	if (state & (TASK_INTERRUPTIBLE | TASK_UNINTERRUPTIBLE))
+		sched_show_task(watch->task);
+}
+
+int talih_pass2_mount_stune(struct path *path)
+{
+	const unsigned long flags = MS_NOSUID | MS_NODEV | MS_NOEXEC;
+	const int mnt_flags = MNT_NOSUID | MNT_NODEV | MNT_NOEXEC | MNT_RELATIME;
+	struct talih_pass2_stune_watch watch = {
+		.task = current,
+		.stage = "security_sb_mount",
+	};
+	char *options;
+	int ret;
+
+	if (task_pid_nr(current) != 1 || path->dentry->d_sb->s_magic != TMPFS_MAGIC)
+		return -EPERM;
+	options = (char *)get_zeroed_page(GFP_KERNEL);
+	if (!options)
+		return -ENOMEM;
+	memcpy(options, "schedtune", sizeof("schedtune"));
+
+	INIT_DELAYED_WORK_ONSTACK(&watch.work, talih_pass2_stune_timeout);
+	queue_delayed_work(system_unbound_wq, &watch.work, 3 * HZ);
+	ret = security_sb_mount("none", path, "cgroup", flags, options);
+	if (!ret) {
+		WRITE_ONCE(watch.stage, "may_mount");
+		if (!may_mount())
+			ret = -EPERM;
+	}
+	pr_info("TALIH_PASS2_DIAG: stune native mount checks=%d\n", ret);
+	if (!ret) {
+		WRITE_ONCE(watch.stage, "do_new_mount");
+		/* 与 do_mount 的新挂载路径一致，由 lock_mount 取得写锁。 */
+		ret = do_new_mount(path, "cgroup", 0, mnt_flags, "none", options);
+	}
+	cancel_delayed_work_sync(&watch.work);
+	destroy_delayed_work_on_stack(&watch.work);
+	free_page((unsigned long)options);
+	return ret;
+}
+#endif
 
 int finish_automount(struct vfsmount *m, struct path *path)
 {

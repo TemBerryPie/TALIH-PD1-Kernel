@@ -1801,6 +1801,10 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 	{ 44, { "mkdir", "/mnt/cd-rom", "0000", "system", "system" } },
 };
 
+static const struct talih_pass2_rc_command talih_pass2_lk_env_boundary = {
+	47, { "chown", "root", "system", "/proc/lk_env" },
+};
+
 /* 主 init.rc 的 early-init 前缀：来源、参数和顺序必须匹配。 */
 static const struct talih_pass2_rc_command talih_pass2_early_init[] = {
 	{ 17, { "write", "/proc/bootprof", "INIT:early-init" } },
@@ -3005,7 +3009,6 @@ out:
 }
 
 #define TALIH_PASS2_STUNE_PATH "/dev/stune"
-#define TALIH_PASS2_STUNE_FLAGS (MS_NOSUID | MS_NODEV | MS_NOEXEC)
 
 static bool talih_pass2_is_stune_root(const struct path *path)
 {
@@ -3032,18 +3035,11 @@ static int talih_pass2_create_stune(const struct path *dev)
 	struct path parent, target;
 	struct dentry *dentry;
 	umode_t mode = 0755 & ~current_umask();
-	char *options;
 	int ret;
 
-	options = (char *)get_zeroed_page(GFP_KERNEL);
-	if (!options)
-		return -ENOMEM;
-	memcpy(options, "schedtune", sizeof("schedtune"));
 	dentry = kern_path_create(AT_FDCWD, TALIH_PASS2_STUNE_PATH, &parent, LOOKUP_DIRECTORY);
-	if (IS_ERR(dentry)) {
-		ret = PTR_ERR(dentry);
-		goto out;
-	}
+	if (IS_ERR(dentry))
+		return PTR_ERR(dentry);
 	ret = -EXDEV;
 	if (path_equal(&parent, dev) && dentry->d_parent == dev->dentry) {
 		ret = security_path_mkdir(&parent, dentry, mode);
@@ -3058,12 +3054,10 @@ static int talih_pass2_create_stune(const struct path *dev)
 	done_path_create(&parent, dentry);
 	pr_info("TALIH_PASS2_DIAG: stune mkdir=%d\n", ret);
 	if (!ret) {
-		ret = path_mount("none", &target, "cgroup", TALIH_PASS2_STUNE_FLAGS, options);
-		path_put(&target);
+		ret = talih_pass2_mount_stune(&target);
 		pr_info("TALIH_PASS2_DIAG: stune cgroup mount=%d\n", ret);
+		path_put(&target);
 	}
-out:
-	free_page((unsigned long)options);
 	return ret;
 }
 
@@ -3169,6 +3163,31 @@ static int talih_pass2_prepare_vm(u32 line)
 	return talih_pass2_check_init_child("/mnt/vm/early", "/mnt/vm", TMPFS_MAGIC, 0);
 }
 
+/* 只观察 PID 1 的 procfs 对象，不运行原生命令或打开节点。 */
+static void talih_pass2_report_lk_env(void)
+{
+	struct path proc, path;
+	int lookup = -ECANCELED;
+	int ret = kern_path("/proc", LOOKUP_DIRECTORY, &proc);
+
+	if (!ret) {
+		if (proc.dentry != proc.mnt->mnt_root ||
+		    proc.dentry->d_sb->s_magic != PROC_SUPER_MAGIC) {
+			ret = -EXDEV;
+		} else {
+			lookup = kern_path("/proc/lk_env", 0, &path);
+			if (!lookup) {
+				if (path.mnt != proc.mnt || path.dentry->d_parent != proc.dentry ||
+				    !S_ISREG(d_inode(path.dentry)->i_mode))
+					lookup = -EXDEV;
+				path_put(&path);
+			}
+		}
+		path_put(&proc);
+	}
+	pr_info("TALIH_PASS2_DIAG: lk_env boundary PID1 proc=%d lookup=%d\n", ret, lookup);
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -3179,6 +3198,12 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 	u32 line;
 	int ret;
 
+	if (i == ARRAY_SIZE(talih_pass2_tail_commands)) {
+		if (subcontext && talih_pass2_match_rc(&talih_pass2_lk_env_boundary,
+						     action, cmd, begin, end, vendor->path))
+			talih_pass2_report_lk_env();
+		return -ECANCELED;
+	}
 	if (i >= ARRAY_SIZE(talih_pass2_tail_commands) || subcontext != (i != 0) ||
 	    !talih_pass2_match_rc(&talih_pass2_tail_commands[i], action, cmd, begin, end,
 				 i ? vendor->path : TALIH_PASS2_INIT_USB_RC))
