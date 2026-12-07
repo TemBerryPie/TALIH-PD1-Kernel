@@ -2508,6 +2508,10 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 	struct nameidata nd;
 	if (IS_ERR(name))
 		return PTR_ERR(name);
+	if ((flags & LOOKUP_FOLLOW) && talih_pass2_lk_env_window(name->name)) {
+		putname(name);
+		return -EPERM;
+	}
 	if (unlikely(root)) {
 		nd.root = *root;
 		flags |= LOOKUP_ROOT;
@@ -2528,6 +2532,7 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 		return -ENOENT;
 	}
 #endif
+	retval = talih_pass2_check_lk_lookup(name->name, path, retval, false);
 	talih_pass2_note_framework_lookup(name->name, retval);
 	putname(name);
 	return retval;
@@ -3750,6 +3755,8 @@ static int do_o_path(struct nameidata *nd, unsigned flags, struct file *file)
 {
 	struct path path;
 	int error = path_lookupat(nd, flags, &path);
+
+	error = talih_pass2_check_lk_lookup(nd->name ? nd->name->name : NULL, &path, error, true);
 	if (!error) {
 		audit_inode(nd->name, path.dentry, 0);
 		error = vfs_open(&path, file, current_cred());
@@ -3830,6 +3837,9 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	struct filename *fake_pathname;
 #endif
 
+	if (talih_pass2_lk_env_window(pathname->name) &&
+	    (op->open_flag & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW))
+		return ERR_PTR(-EPERM);
 	set_nameidata(&nd, dfd, pathname);
 	filp = path_openat(&nd, op, flags | LOOKUP_RCU);
 	if (unlikely(filp == ERR_PTR(-ECHILD)))

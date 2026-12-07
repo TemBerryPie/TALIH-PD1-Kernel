@@ -23,6 +23,8 @@ int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count)
 void talih_pass2_note_policy_load(size_t size);
 void talih_pass2_note_sdcard_create(const struct path *parent, struct dentry *link,
 				   const char *target);
+bool talih_pass2_lk_env_window(const char *name);
+int talih_pass2_check_lk_lookup(const char *name, struct path *path, int result, bool o_path);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result);
@@ -124,6 +126,17 @@ static inline void talih_pass2_note_policy_load(size_t size)
 static inline void talih_pass2_note_sdcard_create(const struct path *parent,
 						 struct dentry *link, const char *target)
 {
+}
+
+static inline bool talih_pass2_lk_env_window(const char *name)
+{
+	return false;
+}
+
+static inline int talih_pass2_check_lk_lookup(const char *name, struct path *path,
+					      int result, bool o_path)
+{
+	return result;
 }
 
 static inline void talih_pass2_note_getcon_open(const char *name, int flags, int result)
