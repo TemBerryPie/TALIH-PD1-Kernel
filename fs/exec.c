@@ -75,12 +75,14 @@
 #include <linux/magic.h>
 #include <linux/major.h>
 #include <linux/miscdevice.h>
+#include <linux/sched/task_stack.h>
 #include <linux/talih_pass2_diag.h>
 #include <linux/task_work.h>
 #include <linux/uprobes.h>
 #include <linux/workqueue.h>
 #include <asm/ptrace.h>
 #include <asm/sysreg.h>
+#include <trace/events/syscalls.h>
 #endif
 
 #include <linux/uaccess.h>
@@ -2701,6 +2703,81 @@ static int talih_pass2_check_core_descriptors(unsigned int i)
 	return 0;
 }
 
+#if defined(CONFIG_TRACEPOINTS) && defined(CONFIG_HAVE_SYSCALL_TRACEPOINTS)
+#define TALIH_PASS2_MANAGER_SYSCALLS	24
+static struct {
+	long nr, result;
+	bool returned;
+} talih_pass2_manager_syscalls[TALIH_PASS2_MANAGER_SYSCALLS];
+static unsigned int talih_pass2_manager_syscalls_seen;
+
+static bool talih_pass2_framework_committed(void);
+
+static void talih_pass2_manager_sys_enter(void *data, struct pt_regs *regs, long id)
+{
+	unsigned int slot;
+
+	if (!talih_pass2_framework_committed())
+		return;
+	slot = talih_pass2_manager_syscalls_seen++ % TALIH_PASS2_MANAGER_SYSCALLS;
+	talih_pass2_manager_syscalls[slot].nr = id;
+	talih_pass2_manager_syscalls[slot].returned = false;
+}
+
+static void talih_pass2_manager_sys_exit(void *data, struct pt_regs *regs, long result)
+{
+	unsigned int slot;
+
+	if (!talih_pass2_framework_committed() || !talih_pass2_manager_syscalls_seen)
+		return;
+	slot = (talih_pass2_manager_syscalls_seen - 1) % TALIH_PASS2_MANAGER_SYSCALLS;
+	if (talih_pass2_manager_syscalls[slot].nr != syscall_get_nr(current, regs))
+		return;
+	talih_pass2_manager_syscalls[slot].result = result;
+	talih_pass2_manager_syscalls[slot].returned = true;
+}
+
+static int talih_pass2_arm_manager_trace(void)
+{
+	int ret;
+
+	ret = register_trace_sys_enter(talih_pass2_manager_sys_enter, NULL);
+	if (ret)
+		return ret;
+	ret = register_trace_sys_exit(talih_pass2_manager_sys_exit, NULL);
+	if (ret) {
+		unregister_trace_sys_enter(talih_pass2_manager_sys_enter, NULL);
+		tracepoint_synchronize_unregister();
+	}
+	return ret;
+}
+
+static void talih_pass2_finish_manager_trace(bool report)
+{
+	unsigned int first, seen, i;
+
+	unregister_trace_sys_exit(talih_pass2_manager_sys_exit, NULL);
+	unregister_trace_sys_enter(talih_pass2_manager_sys_enter, NULL);
+	tracepoint_synchronize_unregister();
+	if (!report)
+		return;
+	seen = talih_pass2_manager_syscalls_seen;
+	first = seen - min_t(unsigned int, seen, TALIH_PASS2_MANAGER_SYSCALLS);
+	pr_info("TALIH_PASS2_DIAG: framework syscalls seen=%u\n", seen);
+	for (i = first; i < seen; i++) {
+		unsigned int slot = i % TALIH_PASS2_MANAGER_SYSCALLS;
+		bool returned = talih_pass2_manager_syscalls[slot].returned;
+
+		pr_info("TALIH_PASS2_DIAG: framework syscall seq=%u nr=%ld returned=%d result=%ld\n",
+			i, talih_pass2_manager_syscalls[slot].nr, returned,
+			returned ? talih_pass2_manager_syscalls[slot].result : 0L);
+	}
+}
+#else
+static inline int talih_pass2_arm_manager_trace(void) { return 0; }
+static inline void talih_pass2_finish_manager_trace(bool report) { }
+#endif
+
 static int talih_pass2_prepare_core(u32 line, unsigned long begin, unsigned long end)
 {
 	unsigned int i;
@@ -2718,6 +2795,8 @@ static int talih_pass2_prepare_core(u32 line, unsigned long begin, unsigned long
 		ret = talih_pass2_verify_rc(image->rc, image->rc_size, image->rc_crc);
 		if (!ret)
 			ret = talih_pass2_check_core_descriptors(i);
+		if (!ret && i == TALIH_PASS2_MANAGER)
+			ret = talih_pass2_arm_manager_trace();
 		if (ret)
 			return ret;
 		init_completion(&state->done);
@@ -3102,6 +3181,38 @@ static int talih_pass2_manager_prefix_ready(void)
 	return 0;
 }
 
+static void talih_pass2_report_manager_task(struct task_struct *task)
+{
+	struct vm_area_struct *vma;
+	struct mm_struct *mm;
+	unsigned long pc = 0;
+
+	if (!task)
+		return;
+	pr_info("TALIH_PASS2_DIAG: framework task pid=%d state=%ld exit_state=%x exit_code=%x wchan=%ps\n",
+		task_pid_nr(task), READ_ONCE(task->state), READ_ONCE(task->exit_state),
+		READ_ONCE(task->exit_code), (void *)get_wchan(task));
+	if (try_get_task_stack(task)) {
+		pc = READ_ONCE(task_pt_regs(task)->pc);
+		put_task_stack(task);
+	}
+	if (!pc)
+		return;
+	mm = get_task_mm(task);
+	if (!mm)
+		return;
+	if (down_read_trylock(&mm->mmap_sem)) {
+		vma = find_vma(mm, pc);
+		if (vma && pc >= vma->vm_start && (vma->vm_flags & VM_EXEC) &&
+		    vma->vm_file && __mnt_is_readonly(vma->vm_file->f_path.mnt))
+			pr_info("TALIH_PASS2_DIAG: framework task pc_file=%pd offset=%lx\n",
+				vma->vm_file->f_path.dentry,
+				pc - vma->vm_start + (vma->vm_pgoff << PAGE_SHIFT));
+		up_read(&mm->mmap_sem);
+	}
+	mmput(mm);
+}
+
 static void talih_pass2_finish_core(unsigned int line, u32 tag)
 {
 	unsigned int i;
@@ -3114,6 +3225,11 @@ static void talih_pass2_finish_core(unsigned int line, u32 tag)
 			continue;
 		if (!tag && wait_for_completion_timeout(&state->done, 5 * HZ))
 			ret = READ_ONCE(state->result);
+		if (i == TALIH_PASS2_MANAGER) {
+			talih_pass2_finish_manager_trace(ret != 0);
+			if (ret)
+				talih_pass2_report_manager_task(READ_ONCE(state->task));
+		}
 		pr_info("TALIH_PASS2_DIAG: core service %s boundary=%d\n",
 			talih_pass2_core_images[i].name, ret);
 		if (ret || i == TALIH_PASS2_MANAGER)
@@ -5040,10 +5156,16 @@ void talih_pass2_note_getcon_open(const char *name, int flags, int result)
 {
 	unsigned int line = talih_pass2_getcon_line();
 
-	if (talih_pass2_framework_committed() &&
-	    (!strcmp(name, "/dev/binder") || !strcmp(name, "/dev/binderfs/binder")))
-		pr_info("TALIH_PASS2_DIAG: framework binder open pid=%d flags=%#x result=%d\n",
-			task_pid_nr(current), flags, result);
+	if (talih_pass2_framework_committed()) {
+		if (!strcmp(name, "/dev/binder") || !strcmp(name, "/dev/binderfs/binder"))
+			pr_info("TALIH_PASS2_DIAG: framework binder open pid=%d flags=%#x result=%d\n",
+				task_pid_nr(current), flags, result);
+		else if (strstarts(name, "/system/") || strstarts(name, "/apex/") ||
+			 strstarts(name, "/linkerconfig/") ||
+			 strstarts(name, "/dev/__properties__"))
+			pr_info_ratelimited("TALIH_PASS2_DIAG: framework startup open %.120s result=%d\n",
+					    name, result);
+	}
 	if (!line)
 		return;
 	if (!strcmp(name, "/sys/fs/selinux/create")) {
