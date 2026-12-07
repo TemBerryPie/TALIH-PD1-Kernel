@@ -21,6 +21,8 @@ bool talih_pass2_apex_ra_inode(const struct inode *inode);
 bool talih_pass2_apex_ra_file(const struct file *file);
 int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count);
 void talih_pass2_note_policy_load(size_t size);
+void talih_pass2_note_sdcard_create(const struct path *parent, struct dentry *link,
+				   const char *target);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result);
@@ -116,6 +118,11 @@ static inline int talih_pass2_apex_ra_store(dev_t dev, bool ro,
 }
 
 static inline void talih_pass2_note_policy_load(size_t size)
+{
+}
+
+static inline void talih_pass2_note_sdcard_create(const struct path *parent,
+						 struct dentry *link, const char *target)
 {
 }
 
