@@ -10,7 +10,10 @@ struct file;
 struct inode;
 struct iovec;
 struct loop_info64;
+struct msghdr;
 struct path;
+struct sockaddr;
+struct socket;
 struct task_struct;
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
@@ -22,6 +25,7 @@ bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result);
 void talih_pass2_note_getcon_open(const char *name, int flags, int result);
+void talih_pass2_note_framework_lookup(const char *name, int result);
 void talih_pass2_note_framework_stderr(const struct iovec __user *vec, unsigned long vlen,
 				      ssize_t result);
 void talih_pass2_note_getcon_read(const struct file *file, unsigned int fd,
@@ -36,6 +40,13 @@ void talih_pass2_note_framework_ioctl(const struct file *file, unsigned int cmd,
 				      const char *name, int result);
 bool talih_pass2_allow_framework_thread(unsigned long flags);
 bool talih_pass2_framework_worker(void);
+bool talih_pass2_framework_socket_create(int family, int type, int protocol, int kern);
+void talih_pass2_note_framework_socket(const struct socket *sock, int family, int kern);
+bool talih_pass2_framework_property_socket(const struct socket *sock);
+bool talih_pass2_framework_socket_connect(const struct socket *sock,
+					 const struct sockaddr *addr, int len);
+bool talih_pass2_framework_socket_peer(const struct socket *sock, const struct path *peer);
+bool talih_pass2_framework_socket_send(const struct socket *sock, const struct msghdr *msg);
 bool talih_pass2_volatile_scope(void);
 bool talih_pass2_volatile_dentry(const struct dentry *dentry);
 bool talih_pass2_volatile_inode(const struct inode *inode);
@@ -112,6 +123,10 @@ static inline void talih_pass2_note_getcon_open(const char *name, int flags, int
 {
 }
 
+static inline void talih_pass2_note_framework_lookup(const char *name, int result)
+{
+}
+
 static inline void talih_pass2_note_framework_stderr(const struct iovec __user *vec,
 						     unsigned long vlen, ssize_t result)
 {
@@ -169,6 +184,39 @@ static inline bool talih_pass2_allow_framework_thread(unsigned long flags)
 static inline bool talih_pass2_framework_worker(void)
 {
 	return false;
+}
+
+static inline bool talih_pass2_framework_socket_create(int family, int type, int protocol, int kern)
+{
+	return false;
+}
+
+static inline void talih_pass2_note_framework_socket(const struct socket *sock,
+						     int family, int kern)
+{
+}
+
+static inline bool talih_pass2_framework_property_socket(const struct socket *sock)
+{
+	return false;
+}
+
+static inline bool talih_pass2_framework_socket_connect(const struct socket *sock,
+					       const struct sockaddr *addr, int len)
+{
+	return false;
+}
+
+static inline bool talih_pass2_framework_socket_peer(const struct socket *sock,
+					    const struct path *peer)
+{
+	return false;
+}
+
+static inline bool talih_pass2_framework_socket_send(const struct socket *sock,
+					    const struct msghdr *msg)
+{
+	return true;
 }
 
 static inline bool talih_pass2_volatile_scope(void)

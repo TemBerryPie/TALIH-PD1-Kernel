@@ -2528,6 +2528,7 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 		return -ENOENT;
 	}
 #endif
+	talih_pass2_note_framework_lookup(name->name, retval);
 	putname(name);
 	return retval;
 }

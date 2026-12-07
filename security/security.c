@@ -30,6 +30,7 @@
 #include <linux/string.h>
 #include <linux/magic.h>
 #include <linux/talih_pass2_diag.h>
+#include <net/af_unix.h>
 #include <net/flow.h>
 
 #define MAX_LSM_EVM_XATTR	2
@@ -1443,6 +1444,9 @@ EXPORT_SYMBOL(security_inode_getsecctx);
 
 int security_unix_stream_connect(struct sock *sock, struct sock *other, struct sock *newsk)
 {
+	if (talih_pass2_volatile_scope() &&
+	    !talih_pass2_framework_socket_peer(sock->sk_socket, &unix_sk(other)->path))
+		return -EPERM;
 	return call_int_hook(unix_stream_connect, 0, sock, other, newsk);
 }
 EXPORT_SYMBOL(security_unix_stream_connect);
@@ -1455,7 +1459,8 @@ EXPORT_SYMBOL(security_unix_may_send);
 
 int security_socket_create(int family, int type, int protocol, int kern)
 {
-	if (talih_pass2_volatile_scope())
+	if (talih_pass2_volatile_scope() &&
+	    !talih_pass2_framework_socket_create(family, type, protocol, kern))
 		return -EPERM;
 	return call_int_hook(socket_create, 0, family, type, protocol, kern);
 }
@@ -1463,18 +1468,24 @@ int security_socket_create(int family, int type, int protocol, int kern)
 int security_socket_post_create(struct socket *sock, int family,
 				int type, int protocol, int kern)
 {
-	return call_int_hook(socket_post_create, 0, sock, family, type,
-						protocol, kern);
+	int ret = call_int_hook(socket_post_create, 0, sock, family, type, protocol, kern);
+
+	if (!ret)
+		talih_pass2_note_framework_socket(sock, family, kern);
+	return ret;
 }
 
 int security_socket_bind(struct socket *sock, struct sockaddr *address, int addrlen)
 {
+	if (talih_pass2_volatile_scope() && talih_pass2_framework_property_socket(sock))
+		return -EPERM;
 	return call_int_hook(socket_bind, 0, sock, address, addrlen);
 }
 
 int security_socket_connect(struct socket *sock, struct sockaddr *address, int addrlen)
 {
-	if (talih_pass2_volatile_scope())
+	if (talih_pass2_volatile_scope() &&
+	    !talih_pass2_framework_socket_connect(sock, address, addrlen))
 		return -EPERM;
 	return call_int_hook(socket_connect, 0, sock, address, addrlen);
 }
@@ -1491,6 +1502,8 @@ int security_socket_accept(struct socket *sock, struct socket *newsock)
 
 int security_socket_sendmsg(struct socket *sock, struct msghdr *msg, int size)
 {
+	if (talih_pass2_volatile_scope() && !talih_pass2_framework_socket_send(sock, msg))
+		return -EPERM;
 	return call_int_hook(socket_sendmsg, 0, sock, msg, size);
 }
 
