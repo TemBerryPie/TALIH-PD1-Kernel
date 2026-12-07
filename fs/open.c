@@ -793,6 +793,7 @@ static int do_dentry_open(struct file *f,
 		open = f->f_op->open;
 	if (open) {
 		error = open(inode, f);
+		talih_pass2_note_binder_open_stage(&f->f_path, "device-open", error);
 		if (error)
 			goto cleanup_all;
 	}

@@ -1046,11 +1046,15 @@ int security_file_open(struct file *file, const struct cred *cred)
 {
 	int ret;
 
-	if (!talih_pass2_core_file_open(file))
+	if (!talih_pass2_core_file_open(file)) {
+		talih_pass2_note_binder_open_stage(&file->f_path, "diag-core", -EPERM);
 		return -EPERM;
+	}
 	if (talih_pass2_volatile_scope() &&
-	    !talih_pass2_volatile_file(file, file->f_mode & FMODE_WRITE, true))
+	    !talih_pass2_volatile_file(file, file->f_mode & FMODE_WRITE, true)) {
+		talih_pass2_note_binder_open_stage(&file->f_path, "diag-volatile", -EPERM);
 		return -EPERM;
+	}
 	if (talih_pass2_linker_scope()) {
 		umode_t mode = file_inode(file)->i_mode;
 
@@ -1071,10 +1075,13 @@ int security_file_open(struct file *file, const struct cred *cred)
 		}
 	}
 	ret = call_int_hook(file_open, 0, file, cred);
+	talih_pass2_note_binder_open_stage(&file->f_path, "lsm-open", ret);
 	if (ret)
 		return ret;
 
-	return fsnotify_perm(file, MAY_OPEN);
+	ret = fsnotify_perm(file, MAY_OPEN);
+	talih_pass2_note_binder_open_stage(&file->f_path, "notify-open", ret);
+	return ret;
 }
 
 int security_task_alloc(struct task_struct *task, unsigned long clone_flags)

@@ -38,6 +38,7 @@
 #include <linux/hash.h>
 #include <linux/bitops.h>
 #include <linux/init_task.h>
+#include <linux/talih_pass2_diag.h>
 #include <linux/uaccess.h>
 #if defined(CONFIG_KSU_SUSFS_SUS_PATH) || defined(CONFIG_KSU_SUSFS_OPEN_REDIRECT)
 #include <linux/susfs_def.h>
@@ -3146,8 +3147,10 @@ static int may_open(const struct path *path, int acc_mode, int flag)
 		break;
 	case S_IFBLK:
 	case S_IFCHR:
-		if (!may_open_dev(path))
+		if (!may_open_dev(path)) {
+			talih_pass2_note_binder_open_stage(path, "nodev", -EACCES);
 			return -EACCES;
+		}
 		/*FALLTHRU*/
 	case S_IFIFO:
 	case S_IFSOCK:
@@ -3156,6 +3159,7 @@ static int may_open(const struct path *path, int acc_mode, int flag)
 	}
 
 	error = inode_permission2(mnt, inode, MAY_OPEN | acc_mode);
+	talih_pass2_note_binder_open_stage(path, "may-open", error);
 	if (error)
 		return error;
 

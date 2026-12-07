@@ -2063,7 +2063,8 @@ static struct talih_pass2_core_state {
 	int result;
 	bool enabled, committed;
 } talih_pass2_core_states[ARRAY_SIZE(talih_pass2_core_images)];
-static struct path talih_pass2_framework_binder, talih_pass2_service_kmsg;
+static struct path talih_pass2_framework_binder, talih_pass2_manager_binder;
+static struct path talih_pass2_service_kmsg;
 static struct path talih_pass2_service_cgroup, talih_pass2_service_create;
 static DECLARE_COMPLETION(talih_pass2_core_park);
 static struct callback_head talih_pass2_manager_work;
@@ -5181,7 +5182,26 @@ bool talih_pass2_allow_framework_thread(unsigned long flags)
 static bool talih_pass2_framework_file(const struct file *file)
 {
 	return talih_pass2_framework_committed() &&
-	       path_equal(&file->f_path, &talih_pass2_framework_binder);
+	       path_equal(&file->f_path, &talih_pass2_manager_binder);
+}
+
+void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result)
+{
+	const struct path *expected = &talih_pass2_manager_binder;
+	struct inode *inode;
+	bool same_node, same_mount;
+
+	if (!talih_pass2_framework_committed())
+		return;
+	inode = d_inode(path->dentry);
+	if (!inode || !S_ISCHR(inode->i_mode) ||
+	    (path->dentry != expected->dentry && strcmp(path->dentry->d_name.name, "binder")))
+		return;
+	same_node = path->dentry == expected->dentry;
+	same_mount = path->mnt == expected->mnt;
+	pr_info_ratelimited("TALIH_PASS2_DIAG: binder open stage=%s dev=%u:%u node=%d mount=%d result=%d\n",
+			    stage, MAJOR(inode->i_rdev), MINOR(inode->i_rdev),
+			    same_node, same_mount, result);
 }
 
 static unsigned int talih_pass2_getcon_line(void)
@@ -5961,6 +5981,37 @@ static int talih_pass2_try_core_exec(struct linux_binprm *bprm)
 	return 0;
 }
 
+static int talih_pass2_pin_manager_binder(void)
+{
+	const struct path *expected = &talih_pass2_framework_binder;
+	struct path path, node;
+	int ret;
+
+	ret = kern_path("/dev/binder", LOOKUP_FOLLOW, &path);
+	if (ret)
+		goto out;
+	ret = kern_path("/dev/binderfs/binder", LOOKUP_FOLLOW, &node);
+	if (ret)
+		goto put_path;
+	if (!path_equal(&node, &path) || path.dentry != expected->dentry ||
+	    path.mnt->mnt_sb != expected->mnt->mnt_sb ||
+	    path.mnt->mnt_root != expected->mnt->mnt_root)
+		ret = -EXDEV;
+	path_put(&node);
+	if (ret)
+		goto put_path;
+	talih_pass2_manager_binder = path;
+	pr_info("TALIH_PASS2_DIAG: framework binder view same_mount=%d result=0\n",
+		path.mnt == expected->mnt);
+	return 0;
+
+put_path:
+	path_put(&path);
+out:
+	pr_info("TALIH_PASS2_DIAG: framework binder view result=%d\n", ret);
+	return ret;
+}
+
 static void talih_pass2_commit_core(unsigned int i, int ret)
 {
 	struct talih_pass2_core_state *state = &talih_pass2_core_states[i];
@@ -5968,7 +6019,9 @@ static void talih_pass2_commit_core(unsigned int i, int ret)
 
 	if (ret >= 0)
 		ret = talih_pass2_check_service_context(current->mm, image->interpreter,
-						image->domain);
+							image->domain);
+	if (!ret && i == TALIH_PASS2_MANAGER)
+		ret = talih_pass2_pin_manager_binder();
 	if (!ret) {
 		WRITE_ONCE(state->committed, true);
 		pr_info("TALIH_PASS2_DIAG: core service %s exec committed pid=%d\n",

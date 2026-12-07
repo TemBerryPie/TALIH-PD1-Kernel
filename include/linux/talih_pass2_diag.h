@@ -20,6 +20,7 @@ int talih_pass2_apex_ra_store(dev_t dev, bool ro, const char *buf, size_t count)
 void talih_pass2_note_policy_load(size_t size);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
+void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result);
 void talih_pass2_note_getcon_open(const char *name, int flags, int result);
 void talih_pass2_note_framework_stderr(const struct iovec __user *vec, unsigned long vlen,
 				      ssize_t result);
@@ -121,6 +122,11 @@ static inline void talih_pass2_note_getcon_read(const struct file *file, unsigne
 
 static inline void talih_pass2_note_getcon_vm(const char *name, unsigned long len,
 					      unsigned long prot, unsigned long flags, long result)
+{
+}
+
+static inline void talih_pass2_note_binder_open_stage(const struct path *path,
+						      const char *stage, int result)
 {
 }
 
