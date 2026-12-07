@@ -11,6 +11,7 @@
 #include <linux/bio.h>
 #include <linux/dax.h>
 #include <linux/slab.h>
+#include <linux/sched.h>
 #include <linux/device-mapper.h>
 
 #define DM_MSG_PREFIX "linear"
@@ -97,6 +98,17 @@ static void linear_map_bio(struct dm_target *ti, struct bio *bio)
 
 int dm_linear_map(struct dm_target *ti, struct bio *bio)
 {
+	if (IS_ENABLED(CONFIG_TALIH_PASS2_BOOT_DIAG) && task_pid_nr(current) == 1 &&
+	    bio_op(bio) == REQ_OP_READ && bio->bi_iter.bi_sector == 0) {
+		struct gendisk *disk = dm_disk(dm_table_get_md(ti->table));
+		struct linear_c *lc = ti->private;
+		struct block_device *bdev = lc->dev->bdev;
+
+		DMINFO("TALIH_PASS2_DIAG: dm first read %s src=%u:%u part=%llu off=%llu len=%llu",
+		       disk->disk_name, MAJOR(bdev->bd_dev), MINOR(bdev->bd_dev),
+		       (unsigned long long)get_start_sect(bdev),
+		       (unsigned long long)lc->start, (unsigned long long)ti->len);
+	}
 	linear_map_bio(ti, bio);
 
 	return DM_MAPIO_REMAPPED;

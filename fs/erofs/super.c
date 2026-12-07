@@ -8,6 +8,9 @@
 #include <linux/parser.h>
 #include <linux/seq_file.h>
 #include <linux/exportfs.h>
+#include <linux/magic.h>
+#include <linux/sched.h>
+#include <asm/unaligned.h>
 #include "xattr.h"
 
 #define CREATE_TRACE_POINTS
@@ -201,6 +204,13 @@ static int erofs_read_superblock(struct super_block *sb)
 	}
 
 	dsb = (struct erofs_super_block *)(data + EROFS_SUPER_OFFSET);
+	if (IS_ENABLED(CONFIG_TALIH_PASS2_BOOT_DIAG) && task_pid_nr(current) == 1)
+		erofs_info(sb, "TALIH_PASS2_DIAG: erofs first-block dev=%u:%u magic_ok=%d zero=%d ext4_signature=%d",
+			   MAJOR(sb->s_bdev->bd_dev), MINOR(sb->s_bdev->bd_dev),
+			   le32_to_cpu(dsb->magic) == EROFS_SUPER_MAGIC_V1,
+			   !memchr_inv(data, 0, PAGE_SIZE),
+			   get_unaligned_le16(data + EROFS_SUPER_OFFSET + 0x38) ==
+					      EXT4_SUPER_MAGIC);
 	ret = -EINVAL;
 	if (le32_to_cpu(dsb->magic) != EROFS_SUPER_MAGIC_V1) {
 		erofs_err(sb, "cannot find valid erofs superblock");
