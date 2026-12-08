@@ -2727,11 +2727,14 @@ static bool talih_pass2_early_fs_bootprof_eacces;
 static struct {
 	struct path path;
 	int open_result;
+	int may_result;
 	int lsm_result;
 	unsigned int aux_seen;
+	bool active;
 	bool started;
 	bool parent_seen;
 	bool leaf_seen;
+	bool may_seen;
 	bool lsm_seen;
 	bool veto;
 	bool invalid;
@@ -6205,7 +6208,8 @@ static bool talih_pass2_early_fs_bootprof_scope(void)
 {
 	return task_pid_nr(current) == 1 && current->mm == READ_ONCE(talih_pass2_second_mm) &&
 		READ_ONCE(talih_pass2_followup_line) == TALIH_PASS2_EARLY_FS_BOOTPROF &&
-		READ_ONCE(talih_pass2_action_active);
+		READ_ONCE(talih_pass2_action_active) &&
+		READ_ONCE(talih_pass2_early_fs_bootprof.active);
 }
 
 int talih_pass2_begin_bootprof_open(const char *name, int flags)
@@ -6272,11 +6276,26 @@ int talih_pass2_check_bootprof_leaf(const char *name, const struct dentry *leaf)
 	return 0;
 }
 
+int talih_pass2_note_bootprof_may_open(const char *name, const struct path *path, int result)
+{
+	if (!talih_pass2_early_fs_bootprof_scope() || strcmp(name, TALIH_PASS2_BOOTPROF_NODE))
+		return result;
+	/* follow_managed 之后，以实际接受 may_open 的挂载和节点为准。 */
+	if (!talih_pass2_early_fs_bootprof.leaf_seen || talih_pass2_early_fs_bootprof.may_seen ||
+	    !path_equal(path, &talih_pass2_early_fs_bootprof.path)) {
+		talih_pass2_early_fs_bootprof.invalid = true;
+		return result ?: -EXDEV;
+	}
+	talih_pass2_early_fs_bootprof.may_seen = true;
+	talih_pass2_early_fs_bootprof.may_result = result;
+	return result;
+}
+
 int talih_pass2_guard_bootprof_open(const struct file *file, int result)
 {
 	if (!talih_pass2_early_fs_bootprof_scope() || !(file->f_mode & FMODE_WRITE))
 		return result;
-	if (!talih_pass2_early_fs_bootprof.leaf_seen ||
+	if (!talih_pass2_early_fs_bootprof.may_seen || talih_pass2_early_fs_bootprof.may_result ||
 	    !path_equal(&file->f_path, &talih_pass2_early_fs_bootprof.path) ||
 	    talih_pass2_early_fs_bootprof.lsm_seen) {
 		talih_pass2_early_fs_bootprof.invalid = true;
@@ -6317,8 +6336,10 @@ static int talih_pass2_prepare_early_fs_bootprof(void)
 		return -EXDEV;
 	}
 	talih_pass2_early_fs_bootprof.open_result = -EINPROGRESS;
+	talih_pass2_early_fs_bootprof.may_result = -EINPROGRESS;
 	talih_pass2_early_fs_bootprof.lsm_result = -EINPROGRESS;
 	talih_pass2_early_fs_bootprof_eacces = false;
+	WRITE_ONCE(talih_pass2_early_fs_bootprof.active, true);
 	return 0;
 }
 
@@ -6326,14 +6347,17 @@ static int talih_pass2_finish_early_fs_bootprof(u32 tag)
 {
 	struct path path, *pin = &talih_pass2_early_fs_bootprof.path;
 	int open = talih_pass2_early_fs_bootprof.open_result;
+	int may = talih_pass2_early_fs_bootprof.may_result;
 	int lsm = talih_pass2_early_fs_bootprof.lsm_result;
 	bool seen = talih_pass2_early_fs_bootprof.lsm_seen;
-	bool leaf = talih_pass2_early_fs_bootprof.leaf_seen;
+	bool resolved = talih_pass2_early_fs_bootprof.may_seen;
 	bool veto = talih_pass2_early_fs_bootprof.veto;
 	int ret = -EIO;
 
-	if (!talih_pass2_early_fs_bootprof.invalid && leaf &&
-	    !veto && open == -EACCES && (!seen || lsm == -EACCES) &&
+	/* 失败停车不会返回调用方，先收掉本条窗口再释放路径。 */
+	WRITE_ONCE(talih_pass2_early_fs_bootprof.active, false);
+	if (!talih_pass2_early_fs_bootprof.invalid && resolved && !veto && open == -EACCES &&
+	    ((may == -EACCES && !seen) || (!may && seen && lsm == -EACCES)) &&
 	    tag == 1 && talih_pass2_early_fs_bootprof_eacces) {
 		ret = kern_path(TALIH_PASS2_BOOTPROF_NODE, 0, &path);
 		if (!ret) {
@@ -6342,8 +6366,9 @@ static int talih_pass2_finish_early_fs_bootprof(u32 tag)
 			path_put(&path);
 		}
 	}
-	pr_info("TALIH_PASS2_DIAG: early-fs L681 open=%d leaf=%d lsm_seen=%d raw=%d veto=%d invalid=%d tag=%u boundary=%d\n",
-		open, leaf, seen, lsm, veto, talih_pass2_early_fs_bootprof.invalid, tag, ret);
+	pr_info("TALIH_PASS2_DIAG: early-fs L681 open=%d resolved=%d may=%d lsm_seen=%d raw=%d veto=%d invalid=%d tag=%u boundary=%d\n",
+		open, resolved, may, seen, lsm, veto,
+		talih_pass2_early_fs_bootprof.invalid, tag, ret);
 	path_put(pin);
 	pin->dentry = NULL;
 	return ret;

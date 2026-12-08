@@ -3681,6 +3681,7 @@ finish_open:
 	}
 finish_open_created:
 	error = may_open(&nd->path, acc_mode, open_flag);
+	error = talih_pass2_note_bootprof_may_open(nd->name->name, &nd->path, error);
 	if (error)
 		goto out;
 	BUG_ON(*opened & FILE_OPENED); /* once it's opened, it's opened */
