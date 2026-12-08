@@ -1828,6 +1828,8 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 	{ 165, { "setprop", "debug.hwui.skia_use_perfetto_track_events", "false" } },
 	{ 166, { "setprop", "debug.renderengine.skia_tracing_enabled", "false" } },
 	{ 167, { "setprop", "debug.renderengine.skia_use_perfetto_track_events", "false" } },
+	{ 3, { "setprop", "sys.ota.type", "recovery" } },
+	{ 7, { "setprop", "sys.ota.type", "update_engine" } },
 };
 
 #define TALIH_PASS2_TAIL_PROJECT_FIRST 17
@@ -1839,13 +1841,141 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 #define TALIH_PASS2_TAIL_SYSTEM_BSSL (TALIH_PASS2_TAIL_CMDLINE + 1)
 #define TALIH_PASS2_TAIL_AUDIO (TALIH_PASS2_TAIL_SYSTEM_BSSL + 2)
 #define TALIH_PASS2_TAIL_PERFETTO (TALIH_PASS2_TAIL_AUDIO + 1)
+#define TALIH_PASS2_TAIL_HYPSYS (TALIH_PASS2_TAIL_PERFETTO + 5)
 #define TALIH_PASS2_SYSTEM_BSSL_RC "/system/etc/init/hw/init.boringssl.zygote64_32.rc"
 #define TALIH_PASS2_AUDIO_RC "/system/etc/init/audioserver.rc"
 #define TALIH_PASS2_PERFETTO_RC "/system/etc/init/perfetto.rc"
+#define TALIH_PASS2_HYPSYS_RC "/system_ext/etc/init/hypsys_system.rc"
+#define TALIH_PASS2_TAIL_SETPROP_RET 0x108120UL
 #define TALIH_PASS2_PROJECT_RC "/vendor/etc/init/hw/init.project.rc"
 #define TALIH_PASS2_LK_ENV "/proc/lk_env"
 #define TALIH_PASS2_SDCARD_PATH "/mnt/sdcard"
 #define TALIH_PASS2_SDCARD_TARGET "/storage/self/primary"
+
+#define TALIH_PASS2_CAMERA_START 0x8200U
+#define TALIH_PASS2_CAMERA_RC "/system_ext/etc/init/init.miui.cameraopt.rc"
+#define TALIH_PASS2_CAM_CPUSET(n) "/dev/cpuset/camera-daemon/limit-level" #n
+#define TALIH_PASS2_CAM_CPUCTL(n) "/dev/cpuctl/camera-daemon/limit-level" #n
+#define TALIH_PASS2_CAM_MEMCG "/dev/memcg/camera"
+
+/* 只到 cameraopt on init 的最后一条 cgroup 命令，不进入 sysfs。 */
+static const struct talih_pass2_rc_command talih_pass2_camera_commands[] = {
+	{ 3, { "mkdir", TALIH_PASS2_CAM_CPUSET(0) } },
+	{ 4, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(0) "/cpus" } },
+	{ 5, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(0) "/mems" } },
+	{ 6, { "mkdir", TALIH_PASS2_CAM_CPUSET(1) } },
+	{ 7, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(1) "/cpus" } },
+	{ 8, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(1) "/mems" } },
+	{ 9, { "mkdir", TALIH_PASS2_CAM_CPUSET(2) } },
+	{ 10, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(2) "/cpus" } },
+	{ 11, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(2) "/mems" } },
+	{ 12, { "mkdir", TALIH_PASS2_CAM_CPUSET(3) } },
+	{ 13, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(3) "/cpus" } },
+	{ 14, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(3) "/mems" } },
+	{ 15, { "mkdir", TALIH_PASS2_CAM_CPUSET(4) } },
+	{ 16, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(4) "/cpus" } },
+	{ 17, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(4) "/mems" } },
+	{ 18, { "mkdir", TALIH_PASS2_CAM_CPUSET(5) } },
+	{ 19, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(5) "/cpus" } },
+	{ 20, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(5) "/mems" } },
+	{ 21, { "mkdir", TALIH_PASS2_CAM_CPUSET(6) } },
+	{ 22, { "copy", "/dev/cpuset/cpus", TALIH_PASS2_CAM_CPUSET(6) "/cpus" } },
+	{ 23, { "copy", "/dev/cpuset/mems", TALIH_PASS2_CAM_CPUSET(6) "/mems" } },
+	{ 26, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(0) } },
+	{ 27, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(0) "/tasks" } },
+	{ 28, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(0) "/cpus" } },
+	{ 29, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(0) "/cgroup.procs" } },
+	{ 30, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(1) } },
+	{ 31, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(1) "/tasks" } },
+	{ 32, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(1) "/cpus" } },
+	{ 33, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(1) "/cgroup.procs" } },
+	{ 34, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(2) } },
+	{ 35, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(2) "/tasks" } },
+	{ 36, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(2) "/cpus" } },
+	{ 37, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(2) "/cgroup.procs" } },
+	{ 38, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(3) } },
+	{ 39, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(3) "/tasks" } },
+	{ 40, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(3) "/cpus" } },
+	{ 41, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(3) "/cgroup.procs" } },
+	{ 42, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(4) } },
+	{ 43, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(4) "/tasks" } },
+	{ 44, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(4) "/cpus" } },
+	{ 45, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(4) "/cgroup.procs" } },
+	{ 46, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(5) } },
+	{ 47, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(5) "/tasks" } },
+	{ 48, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(5) "/cpus" } },
+	{ 49, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(5) "/cgroup.procs" } },
+	{ 50, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(6) } },
+	{ 51, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(6) "/tasks" } },
+	{ 52, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(6) "/cpus" } },
+	{ 53, { "chown", "system", "system", TALIH_PASS2_CAM_CPUSET(6) "/cgroup.procs" } },
+	{ 56, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(0) "/tasks" } },
+	{ 57, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(0) "/cpus" } },
+	{ 58, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(1) "/tasks" } },
+	{ 59, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(1) "/cpus" } },
+	{ 60, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(2) "/tasks" } },
+	{ 61, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(2) "/cpus" } },
+	{ 62, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(3) "/tasks" } },
+	{ 63, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(3) "/cpus" } },
+	{ 64, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(4) "/tasks" } },
+	{ 65, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(4) "/cpus" } },
+	{ 66, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(5) "/tasks" } },
+	{ 67, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(5) "/cpus" } },
+	{ 68, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(6) "/tasks" } },
+	{ 69, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(6) "/cpus" } },
+	{ 70, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(0) "/cgroup.procs" } },
+	{ 71, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(1) "/cgroup.procs" } },
+	{ 72, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(2) "/cgroup.procs" } },
+	{ 73, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(3) "/cgroup.procs" } },
+	{ 74, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(4) "/cgroup.procs" } },
+	{ 75, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(5) "/cgroup.procs" } },
+	{ 76, { "chmod", "0664", TALIH_PASS2_CAM_CPUSET(6) "/cgroup.procs" } },
+	{ 78, { "mkdir", TALIH_PASS2_CAM_CPUCTL(0) } },
+	{ 79, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(0) } },
+	{ 80, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(0) "/tasks" } },
+	{ 81, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(0) "/cgroup.procs" } },
+	{ 82, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(0) "/cpu.shares" } },
+	{ 83, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(0) "/tasks" } },
+	{ 84, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(0) "/cgroup.procs" } },
+	{ 85, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(0) "/cpu.shares" } },
+	{ 87, { "mkdir", TALIH_PASS2_CAM_CPUCTL(1) } },
+	{ 88, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(1) } },
+	{ 89, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(1) "/tasks" } },
+	{ 90, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(1) "/cgroup.procs" } },
+	{ 91, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(1) "/cpu.shares" } },
+	{ 92, { "chmod", "0666", TALIH_PASS2_CAM_CPUCTL(1) "/tasks" } },
+	{ 93, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(1) "/cgroup.procs" } },
+	{ 94, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(1) "/cpu.shares" } },
+	{ 96, { "mkdir", TALIH_PASS2_CAM_CPUCTL(2) } },
+	{ 97, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(2) } },
+	{ 98, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(2) "/tasks" } },
+	{ 99, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(2) "/cgroup.procs" } },
+	{ 100, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(2) "/cpu.shares" } },
+	{ 101, { "chmod", "0666", TALIH_PASS2_CAM_CPUCTL(2) "/tasks" } },
+	{ 102, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(2) "/cgroup.procs" } },
+	{ 103, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(2) "/cpu.shares" } },
+	{ 105, { "mkdir", TALIH_PASS2_CAM_CPUCTL(3) } },
+	{ 106, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(3) } },
+	{ 107, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(3) "/tasks" } },
+	{ 108, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(3) "/cgroup.procs" } },
+	{ 109, { "chown", "system", "system", TALIH_PASS2_CAM_CPUCTL(3) "/cpu.shares" } },
+	{ 110, { "chmod", "0666", TALIH_PASS2_CAM_CPUCTL(3) "/tasks" } },
+	{ 111, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(3) "/cgroup.procs" } },
+	{ 112, { "chmod", "0660", TALIH_PASS2_CAM_CPUCTL(3) "/cpu.shares" } },
+	{ 115, { "chown", "cameraserver", "cameraserver",
+		 "/dev/cpuctl/camera-daemon/cpu.shares" } },
+	{ 116, { "chown", "cameraserver", "cameraserver", "/dev/cpuctl/camera-daemon/tasks" } },
+	{ 117, { "chmod", "0666", "/dev/cpuctl/camera-daemon/cpu.shares" } },
+	{ 118, { "chmod", "0666", "/dev/cpuctl/camera-daemon/tasks" } },
+	{ 121, { "mkdir", TALIH_PASS2_CAM_MEMCG "/", "0755", "system", "system" } },
+	{ 122, { "write", TALIH_PASS2_CAM_MEMCG "/memory.swappiness", "100" } },
+	{ 123, { "write", TALIH_PASS2_CAM_MEMCG "/memory.use_hierarchy", "1" } },
+	{ 124, { "mkdir", TALIH_PASS2_CAM_MEMCG "/app", "0755", "system", "system" } },
+	{ 125, { "mkdir", TALIH_PASS2_CAM_MEMCG "/server", "0755", "system", "system" } },
+	{ 126, { "mkdir", TALIH_PASS2_CAM_MEMCG "/provider", "0755", "system", "system" } },
+	{ 127, { "mkdir", TALIH_PASS2_CAM_MEMCG "/limit", "0755", "system", "system" } },
+	{ 128, { "chmod", "0666", TALIH_PASS2_CAM_MEMCG "/limit/cgroup.procs" } },
+};
 
 static const struct talih_pass2_rc_command talih_pass2_sdcard_system = {
 	349, { "symlink", TALIH_PASS2_SDCARD_TARGET, TALIH_PASS2_SDCARD_PATH },
@@ -2255,7 +2385,8 @@ static struct {
 	int cmdline_result;
 	bool o_path, seen, cmdline_vetoed, cmdline_error_matched;
 } talih_pass2_meta;
-static unsigned int talih_pass2_tail_next;
+static unsigned int talih_pass2_tail_next, talih_pass2_camera_next;
+static int talih_pass2_tail_setprop_result;
 static bool talih_pass2_mount_used;
 static bool talih_pass2_tmp_mounted, talih_pass2_config_mounted, talih_pass2_binder_mounted;
 static bool talih_pass2_apex_isolating;
@@ -3647,6 +3778,8 @@ static const char *talih_pass2_tail_source(unsigned int i)
 		return TALIH_PASS2_SYSTEM_AEE_RC;
 	if (i == TALIH_PASS2_TAIL_VENDOR_AEE)
 		return TALIH_PASS2_VENDOR_AEE_RC;
+	if (i >= TALIH_PASS2_TAIL_HYPSYS)
+		return TALIH_PASS2_HYPSYS_RC;
 	if (i >= TALIH_PASS2_TAIL_PERFETTO)
 		return TALIH_PASS2_PERFETTO_RC;
 	if (i == TALIH_PASS2_TAIL_AUDIO)
@@ -4019,6 +4152,162 @@ static int talih_pass2_audio_dir(bool created)
 	return ret;
 }
 
+static int talih_pass2_camera_target(const char *name, umode_t type, bool create,
+				     int owner, umode_t mode)
+{
+#if defined(CONFIG_CGROUPS) && defined(CONFIG_CPUSETS) && \
+	defined(CONFIG_CGROUP_SCHED) && defined(CONFIG_MEMCG)
+	struct path root, parent, path;
+	struct cgroup *cgrp;
+	struct inode *inode;
+	const char *root_name;
+	unsigned long mask;
+	char parent_name[64], *slash;
+	size_t len;
+	int ret;
+
+	if (!strncmp(name, "/dev/cpuset/", sizeof("/dev/cpuset/") - 1)) {
+		root_name = "/dev/cpuset";
+		mask = BIT(cpuset_cgrp_id);
+	} else if (!strncmp(name, "/dev/cpuctl/", sizeof("/dev/cpuctl/") - 1)) {
+		root_name = "/dev/cpuctl";
+		mask = BIT(cpu_cgrp_id);
+	} else if (!strncmp(name, "/dev/memcg/", sizeof("/dev/memcg/") - 1)) {
+		root_name = "/dev/memcg";
+		mask = BIT(memory_cgrp_id);
+	} else {
+		return -EPERM;
+	}
+	len = strlcpy(parent_name, name, sizeof(parent_name));
+	if (!len || len >= sizeof(parent_name))
+		return -EINVAL;
+	if (parent_name[len - 1] == '/')
+		parent_name[len - 1] = '\0';
+	slash = strrchr(parent_name, '/');
+	if (!slash || slash == parent_name)
+		return -EINVAL;
+	*slash = '\0';
+
+	ret = kern_path(root_name, LOOKUP_DIRECTORY, &root);
+	if (ret)
+		return ret;
+	ret = -EXDEV;
+	if (root.dentry != root.mnt->mnt_root || root.dentry != root.dentry->d_sb->s_root ||
+	    root.dentry->d_sb->s_magic != CGROUP_SUPER_MAGIC || __mnt_is_readonly(root.mnt))
+		goto out_root;
+	cgrp = kernfs_root_from_sb(root.dentry->d_sb)->kn->priv;
+	if (!cgrp || !(READ_ONCE(cgrp->root->subsys_mask) & mask))
+		goto out_root;
+	ret = kern_path(parent_name, LOOKUP_DIRECTORY, &parent);
+	if (ret)
+		goto out_root;
+	ret = -EXDEV;
+	if (parent.mnt != root.mnt ||
+	    (parent.dentry != root.dentry && !is_subdir(parent.dentry, root.dentry)))
+		goto out_parent;
+	ret = kern_path(name, 0, &path);
+	if (ret == -ENOENT && create) {
+		ret = 0;
+	} else if (!ret) {
+		inode = d_inode(path.dentry);
+		if (path.mnt != root.mnt || path.dentry->d_parent != parent.dentry ||
+		    (READ_ONCE(inode->i_mode) & S_IFMT) != type ||
+		    (mode && (READ_ONCE(inode->i_mode) & S_IALLUGO) != mode) ||
+		    (owner >= 0 && (i_uid_read(inode) != owner || i_gid_read(inode) != owner)))
+			ret = -EXDEV;
+		path_put(&path);
+	}
+out_parent:
+	path_put(&parent);
+out_root:
+	path_put(&root);
+	return ret;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+static int talih_pass2_check_camera(const struct talih_pass2_rc_command *cmd, bool done)
+{
+	const char *op = cmd->args[0], *name = cmd->args[1];
+	umode_t type = S_IFREG;
+	unsigned int mode = 0;
+	int owner = -1, ret;
+	bool create = false;
+
+	if (!strcmp(op, "mkdir")) {
+		create = !done;
+		type = S_IFDIR;
+		if (done && cmd->args[2]) {
+			mode = 0755;
+			owner = 1000;
+		}
+	} else if (!strcmp(op, "chown")) {
+		name = cmd->args[3];
+		if (!strncmp(kbasename(name), "limit-level", sizeof("limit-level") - 1))
+			type = S_IFDIR;
+		if (done)
+			owner = !strcmp(cmd->args[1], "system") ? 1000 : 1047;
+	} else if (!strcmp(op, "chmod")) {
+		name = cmd->args[2];
+		if (done && kstrtouint(cmd->args[1], 8, &mode))
+			return -EINVAL;
+	} else if (!strcmp(op, "copy")) {
+		if (!done) {
+			ret = talih_pass2_camera_target(name, S_IFREG, false, -1, 0);
+			if (ret)
+				return ret;
+		}
+		name = cmd->args[2];
+	} else if (strcmp(op, "write")) {
+		return -ECANCELED;
+	}
+	return talih_pass2_camera_target(name, type, create, owner, mode);
+}
+
+static int talih_pass2_prepare_camera(unsigned long action, unsigned long cmd,
+				     unsigned long begin, unsigned long end,
+				     bool subcontext, u16 *id)
+{
+	unsigned int i = talih_pass2_camera_next;
+	const struct talih_pass2_rc_command *entry;
+	int ret;
+
+	if (subcontext || i >= ARRAY_SIZE(talih_pass2_camera_commands))
+		return -ECANCELED;
+	entry = &talih_pass2_camera_commands[i];
+	if (!talih_pass2_match_rc(entry, action, cmd, begin, end, TALIH_PASS2_CAMERA_RC))
+		return -ECANCELED;
+	if (!i) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_CAMERA_RC, 11052, 0xbc24b3e2);
+		if (ret)
+			return ret;
+	}
+	ret = talih_pass2_check_camera(entry, false);
+	if (ret)
+		pr_info("TALIH_PASS2_DIAG: cameraopt prerequisite line=%u result=%d\n",
+			entry->line, ret);
+	*id = TALIH_PASS2_CAMERA_START + i;
+	return ret;
+}
+
+static void talih_pass2_finish_camera(unsigned int i, u32 tag)
+{
+	const struct talih_pass2_rc_command *entry;
+	int ret;
+
+	if (i != talih_pass2_camera_next || i >= ARRAY_SIZE(talih_pass2_camera_commands))
+		talih_pass2_stop_service(-EIO);
+	entry = &talih_pass2_camera_commands[i];
+	ret = tag ? -ECANCELED : talih_pass2_check_camera(entry, true);
+	pr_info("TALIH_PASS2_DIAG: cameraopt line=%u tag=%u boundary=%d\n", entry->line, tag, ret);
+	if (ret)
+		talih_pass2_stop_service(ret);
+	if (++talih_pass2_camera_next == ARRAY_SIZE(talih_pass2_camera_commands))
+		pr_info("TALIH_PASS2_DIAG: cameraopt cgroup batch done=%u\n",
+			talih_pass2_camera_next);
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -4043,9 +4332,16 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 		ret = talih_pass2_verify_rc(TALIH_PASS2_VENDOR_AEE_RC, 47, 0xa0125db8);
 		return ret ? ret : talih_pass2_prepare_vendor_aee(action);
 	}
-	if (i >= TALIH_PASS2_TAIL_PERFETTO)
-		return i == TALIH_PASS2_TAIL_PERFETTO ?
-			talih_pass2_verify_rc(TALIH_PASS2_PERFETTO_RC, 8896, 0x67077b8f) : 0;
+	if (i >= TALIH_PASS2_TAIL_PERFETTO) {
+		ret = 0;
+		if (i == TALIH_PASS2_TAIL_PERFETTO)
+			ret = talih_pass2_verify_rc(TALIH_PASS2_PERFETTO_RC, 8896, 0x67077b8f);
+		else if (i == TALIH_PASS2_TAIL_HYPSYS)
+			ret = talih_pass2_verify_rc(TALIH_PASS2_HYPSYS_RC, 2288, 0xab586e21);
+		if (!ret)
+			WRITE_ONCE(talih_pass2_tail_setprop_result, -EINPROGRESS);
+		return ret;
+	}
 	if (i == TALIH_PASS2_TAIL_AUDIO) {
 		ret = talih_pass2_verify_rc(TALIH_PASS2_AUDIO_RC, 3719, 0xe43e3aa4);
 		return ret ? ret : talih_pass2_audio_dir(false);
@@ -4139,7 +4435,11 @@ static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 			ret = talih_pass2_check_import(action, line, begin, end, subcontext, &id);
 		}
 	} else if (phase == TALIH_PASS2_MANAGER_INIT && talih_pass2_phase_last == 572) {
-		ret = talih_pass2_prepare_init_tail(action, cmd, begin, end, subcontext, &id);
+		if (talih_pass2_tail_next < ARRAY_SIZE(talih_pass2_tail_commands))
+			ret = talih_pass2_prepare_init_tail(action, cmd, begin, end,
+						   subcontext, &id);
+		else
+			ret = talih_pass2_prepare_camera(action, cmd, begin, end, subcontext, &id);
 	} else if (!subcontext && phase == TALIH_PASS2_MANAGER_INIT && line >= 567 &&
 		   line <= 572 && talih_pass2_phase_last == (line == 567 ? 564 : line - 1) &&
 		   talih_pass2_match_rc(&talih_pass2_vm_commands[line - 567], action, cmd,
@@ -4576,6 +4876,11 @@ static void talih_pass2_followup_return(u32 tag)
 	int bssl = talih_pass2_bssl_index(line);
 	bool accepted_error = false;
 
+	if (line >= TALIH_PASS2_CAMERA_START) {
+		talih_pass2_finish_camera(line - TALIH_PASS2_CAMERA_START, tag);
+		talih_pass2_followup_line = 0;
+		return;
+	}
 	pr_info("TALIH_PASS2_DIAG: binder prefix line %u result=%u\n", line, tag);
 	if (line == 349) {
 		int ret = tag ? -EIO : talih_pass2_verify_sdcard();
@@ -4642,6 +4947,14 @@ static void talih_pass2_followup_return(u32 tag)
 		rc_line = talih_pass2_tail_commands[i].line;
 		pr_info("TALIH_PASS2_DIAG: init tail returned file=%s line=%u result=%u\n",
 			kbasename(talih_pass2_tail_source(i)), rc_line, tag);
+		if (i >= TALIH_PASS2_TAIL_PERFETTO) {
+			int result = READ_ONCE(talih_pass2_tail_setprop_result);
+
+			pr_info("TALIH_PASS2_DIAG: init SetProperty line=%u native=%d tag=%u\n",
+				rc_line, result, tag);
+			if (tag || result != 1)
+				talih_pass2_stop_service(-EIO);
+		}
 		if (rc_line == 47 || rc_line == 48 ||
 		    (i >= TALIH_PASS2_TAIL_ITEMS_FIRST && i < TALIH_PASS2_TAIL_SYSTEM_BSSL)) {
 			int ret = talih_pass2_finish_meta(rc_line, tag);
@@ -4839,6 +5152,13 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
 			talih_pass2_note_native_error("start", line, 0, NULL);
+		} else if (line >= TALIH_PASS2_CAMERA_START) {
+			unsigned int i = line - TALIH_PASS2_CAMERA_START;
+
+			if (i < ARRAY_SIZE(talih_pass2_camera_commands))
+				talih_pass2_note_native_error("cameraopt",
+						     talih_pass2_camera_commands[i].line,
+						     0, NULL);
 		} else if (line >= TALIH_PASS2_TAIL_START &&
 			   line - TALIH_PASS2_TAIL_START < ARRAY_SIZE(talih_pass2_tail_commands)) {
 			unsigned int i = line - TALIH_PASS2_TAIL_START;
@@ -5269,6 +5589,25 @@ static int talih_pass2_property_add_hit(struct uprobe_consumer *self,
 	return 0;
 }
 
+static int talih_pass2_tail_setprop_hit(struct uprobe_consumer *self, struct pt_regs *regs)
+{
+	struct talih_pass2_probe *probe = container_of(self, struct talih_pass2_probe, consumer);
+	unsigned int line = READ_ONCE(talih_pass2_followup_line);
+	u32 result = regs->regs[0];
+
+	if (line < TALIH_PASS2_TAIL_START + TALIH_PASS2_TAIL_PERFETTO ||
+	    line >= TALIH_PASS2_TAIL_START + ARRAY_SIZE(talih_pass2_tail_commands) ||
+	    task_pid_nr(current) != 1 || current->mm != READ_ONCE(talih_pass2_second_mm) ||
+	    instruction_pointer(regs) != probe->pc || regs->regs[30] != probe->pc)
+		return 0;
+	/* 实装 do_setprop 丢弃 libbase 返回值；在原指令前保留其布尔回执。 */
+	if (READ_ONCE(talih_pass2_tail_setprop_result) != -EINPROGRESS)
+		WRITE_ONCE(talih_pass2_tail_setprop_result, -EALREADY);
+	else
+		WRITE_ONCE(talih_pass2_tail_setprop_result, result <= 1 ? (int)result : -EPROTO);
+	return 0;
+}
+
 static struct talih_pass2_probe talih_pass2_action_probes[] = {
 	{
 		.offset = 0xe8870UL,
@@ -5296,6 +5635,13 @@ static struct talih_pass2_probe talih_pass2_action_probes[] = {
 		.insn = 0xf9401ff4U,
 		.consumer = {
 			.handler = talih_pass2_action_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_TAIL_SETPROP_RET,
+		.insn = 0xf94016c8U,
+		.consumer = {
+			.handler = talih_pass2_tail_setprop_hit,
 			.filter = talih_pass2_second_filter,
 		},
 	}, {
