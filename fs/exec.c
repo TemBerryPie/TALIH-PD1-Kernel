@@ -1997,6 +1997,423 @@ static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
 	{ 10, { "setprop", TALIH_PASS2_LOCKSTATE, "unknown" } },
 };
 
+#define TALIH_PASS2_LATE_START 0x8400U
+#define TALIH_PASS2_LATE_VENDOR 14
+#define TALIH_PASS2_LATE_ATRACE 16
+#define TALIH_PASS2_ATRACE_RC "/system/etc/init/atrace.rc"
+#define TALIH_PASS2_TRACE_ROOT "/sys/kernel/tracing"
+#define TALIH_PASS2_TRACE_COMPAT "/sys/kernel/debug/tracing"
+#define TALIH_PASS2_ATR(s) TALIH_PASS2_TRACE_ROOT "/" s
+#define TALIH_PASS2_ATR_DBG(s) TALIH_PASS2_TRACE_COMPAT "/" s
+
+static const struct talih_pass2_rc_command talih_pass2_late_commands[] = {
+	{ 618, { "write", "/proc/bootprof", "INIT:late-init" } },
+	{ 620, { "trigger", "early-fs" } },
+	{ 627, { "trigger", "factory-fs" } },
+	{ 629, { "trigger", "fs" } },
+	{ 630, { "trigger", "post-fs" } },
+	{ 637, { "trigger", "late-fs" } },
+	{ 641, { "trigger", "post-fs-data" } },
+	{ 644, { "trigger", "load-bpf-programs" } },
+	{ 645, { "trigger", "bpf-progs-loaded" } },
+	{ 649, { "trigger", "perf_pin_init" } },
+	{ 653, { "trigger", "zygote-start" } },
+	{ 656, { "trigger", "firmware_mounts_complete" } },
+	{ 658, { "trigger", "early-boot" } },
+	{ 659, { "trigger", "boot" } },
+	{ 62, { "write", "/proc/bootprof", "INIT:late-init" } },
+	{ 64, { "write", "/sys/kernel/rcu_expedited", "1" } },
+	{ 6, { "chmod", "0222", TALIH_PASS2_ATR_DBG("trace_marker") } },
+	{ 7, { "chmod", "0222", TALIH_PASS2_ATR("trace_marker") } },
+	{ 10, { "write", "/proc/sys/kernel/sched_schedstats", "1" } },
+	{ 14, { "chmod", "0666", TALIH_PASS2_ATR_DBG("trace_clock") } },
+	{ 15, { "chmod", "0666", TALIH_PASS2_ATR("trace_clock") } },
+	{ 16, { "chmod", "0666", TALIH_PASS2_ATR_DBG("buffer_percent") } },
+	{ 17, { "chmod", "0666", TALIH_PASS2_ATR("buffer_percent") } },
+	{ 18, { "chmod", "0666", TALIH_PASS2_ATR_DBG("buffer_size_kb") } },
+	{ 19, { "chmod", "0666", TALIH_PASS2_ATR("buffer_size_kb") } },
+	{ 20, { "chmod", "0666", TALIH_PASS2_ATR_DBG("options/overwrite") } },
+	{ 21, { "chmod", "0666", TALIH_PASS2_ATR("options/overwrite") } },
+	{ 22, { "chmod", "0666", TALIH_PASS2_ATR_DBG("options/print-tgid") } },
+	{ 23, { "chmod", "0666", TALIH_PASS2_ATR("options/print-tgid") } },
+	{ 24, { "chmod", "0666", TALIH_PASS2_ATR_DBG("options/record-tgid") } },
+	{ 25, { "chmod", "0666", TALIH_PASS2_ATR("options/record-tgid") } },
+	{ 26, { "chmod", "0666", TALIH_PASS2_ATR_DBG("saved_cmdlines_size") } },
+	{ 27, { "chmod", "0666", TALIH_PASS2_ATR("saved_cmdlines_size") } },
+	{ 28, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_switch/enable") } },
+	{ 29, { "chmod", "0666", TALIH_PASS2_ATR("events/sched/sched_switch/enable") } },
+	{ 30, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_wakeup/enable") } },
+	{ 31, { "chmod", "0666", TALIH_PASS2_ATR("events/sched/sched_wakeup/enable") } },
+	{ 32, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_blocked_reason/enable") } },
+	{ 33, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/sched/sched_blocked_reason/enable") } },
+	{ 34, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_cpu_hotplug/enable") } },
+	{ 35, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/sched/sched_cpu_hotplug/enable") } },
+	{ 36, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_pi_setprio/enable") } },
+	{ 37, { "chmod", "0666", TALIH_PASS2_ATR("events/sched/sched_pi_setprio/enable") } },
+	{ 38, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_process_exit/enable") } },
+	{ 39, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/sched/sched_process_exit/enable") } },
+	{ 40, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_process_free/enable") } },
+	{ 41, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/sched/sched_process_free/enable") } },
+	{ 42, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_waking/enable") } },
+	{ 43, { "chmod", "0666", TALIH_PASS2_ATR("events/sched/sched_waking/enable") } },
+	{ 44, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/sched/sched_wakeup_new/enable") } },
+	{ 45, { "chmod", "0666", TALIH_PASS2_ATR("events/sched/sched_wakeup_new/enable") } },
+	{ 46, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/cgroup/enable") } },
+	{ 47, { "chmod", "0666", TALIH_PASS2_ATR("events/cgroup/enable") } },
+	{ 48, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/power/cpu_frequency/enable") } },
+	{ 49, { "chmod", "0666", TALIH_PASS2_ATR("events/power/cpu_frequency/enable") } },
+	{ 50, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/power/cpu_idle/enable") } },
+	{ 51, { "chmod", "0666", TALIH_PASS2_ATR("events/power/cpu_idle/enable") } },
+	{ 52, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/power/clock_enable/enable") } },
+	{ 53, { "chmod", "0666", TALIH_PASS2_ATR("events/power/clock_enable/enable") } },
+	{ 54, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/power/clock_disable/enable") } },
+	{ 55, { "chmod", "0666", TALIH_PASS2_ATR("events/power/clock_disable/enable") } },
+	{ 56, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/power/clock_set_rate/enable") } },
+	{ 57, { "chmod", "0666", TALIH_PASS2_ATR("events/power/clock_set_rate/enable") } },
+	{ 58, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/power/cpu_frequency_limits/enable") } },
+	{ 59, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/power/cpu_frequency_limits/enable") } },
+	{ 60, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/cpuhp/cpuhp_enter/enable") } },
+	{ 61, { "chmod", "0666", TALIH_PASS2_ATR("events/cpuhp/cpuhp_enter/enable") } },
+	{ 62, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/cpuhp/cpuhp_exit/enable") } },
+	{ 63, { "chmod", "0666", TALIH_PASS2_ATR("events/cpuhp/cpuhp_exit/enable") } },
+	{ 64, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/cpuhp/cpuhp_pause/enable") } },
+	{ 65, { "chmod", "0666", TALIH_PASS2_ATR("events/cpuhp/cpuhp_pause/enable") } },
+	{ 74, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/power/suspend_resume/enable") } },
+	{ 75, { "chmod", "0666", TALIH_PASS2_ATR("events/power/suspend_resume/enable") } },
+	{ 76, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/cpufreq_interactive/enable") } },
+	{ 77, { "chmod", "0666", TALIH_PASS2_ATR("events/cpufreq_interactive/enable") } },
+	{ 78, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/vmscan/mm_vmscan_direct_reclaim_begin/enable") } },
+	{ 79, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/vmscan/mm_vmscan_direct_reclaim_begin/enable") } },
+	{ 80, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/vmscan/mm_vmscan_direct_reclaim_end/enable") } },
+	{ 81, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/vmscan/mm_vmscan_direct_reclaim_end/enable") } },
+	{ 82, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/vmscan/mm_vmscan_kswapd_wake/enable") } },
+	{ 83, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/vmscan/mm_vmscan_kswapd_wake/enable") } },
+	{ 84, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/vmscan/mm_vmscan_kswapd_sleep/enable") } },
+	{ 85, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/vmscan/mm_vmscan_kswapd_sleep/enable") } },
+	{ 86, { "chmod", "0666", TALIH_PASS2_ATR_DBG("tracing_on") } },
+	{ 87, { "chmod", "0666", TALIH_PASS2_ATR("tracing_on") } },
+	{ 88, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_transaction/enable") } },
+	{ 89, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/binder/binder_transaction/enable") } },
+	{ 90, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_transaction_received/enable") } },
+	{ 91, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/binder/binder_transaction_received/enable") } },
+	{ 92, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_transaction_alloc_buf/enable") } },
+	{ 93, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/binder/binder_transaction_alloc_buf/enable") } },
+	{ 94, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_lock/enable") } },
+	{ 95, { "chmod", "0666", TALIH_PASS2_ATR("events/binder/binder_lock/enable") } },
+	{ 96, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_locked/enable") } },
+	{ 97, { "chmod", "0666", TALIH_PASS2_ATR("events/binder/binder_locked/enable") } },
+	{ 98, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_unlock/enable") } },
+	{ 99, { "chmod", "0666", TALIH_PASS2_ATR("events/binder/binder_unlock/enable") } },
+	{ 100, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_set_priority/enable") } },
+	{ 101, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/binder/binder_set_priority/enable") } },
+	{ 102, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_command/enable") } },
+	{ 103, { "chmod", "0666", TALIH_PASS2_ATR("events/binder/binder_command/enable") } },
+	{ 104, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/binder/binder_return/enable") } },
+	{ 105, { "chmod", "0666", TALIH_PASS2_ATR("events/binder/binder_return/enable") } },
+	{ 106, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/enable") } },
+	{ 107, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/enable") } },
+	{ 108, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/i2c_read/enable") } },
+	{ 109, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/i2c_read/enable") } },
+	{ 110, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/i2c_write/enable") } },
+	{ 111, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/i2c_write/enable") } },
+	{ 112, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/i2c_result/enable") } },
+	{ 113, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/i2c_result/enable") } },
+	{ 114, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/i2c_reply/enable") } },
+	{ 115, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/i2c_reply/enable") } },
+	{ 116, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/smbus_read/enable") } },
+	{ 117, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/smbus_read/enable") } },
+	{ 118, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/smbus_write/enable") } },
+	{ 119, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/smbus_write/enable") } },
+	{ 120, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/i2c/smbus_result/enable") } },
+	{ 121, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/smbus_result/enable") } },
+	{ 122, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/i2c/smbus_reply/enable") } },
+	{ 123, { "chmod", "0666", TALIH_PASS2_ATR("events/i2c/smbus_reply/enable") } },
+	{ 124, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/lowmemorykiller/enable") } },
+	{ 125, { "chmod", "0666", TALIH_PASS2_ATR("events/lowmemorykiller/enable") } },
+	{ 126, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/sync/enable") } },
+	{ 127, { "chmod", "0666", TALIH_PASS2_ATR("events/sync/enable") } },
+	{ 128, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/fence/enable") } },
+	{ 129, { "chmod", "0666", TALIH_PASS2_ATR("events/fence/enable") } },
+	{ 130, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/dma_fence/enable") } },
+	{ 131, { "chmod", "0666", TALIH_PASS2_ATR("events/dma_fence/enable") } },
+	{ 132, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/kmem/rss_stat/enable") } },
+	{ 133, { "chmod", "0666", TALIH_PASS2_ATR("events/kmem/rss_stat/enable") } },
+	{ 134, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/kmem/ion_heap_grow/enable") } },
+	{ 135, { "chmod", "0666", TALIH_PASS2_ATR("events/kmem/ion_heap_grow/enable") } },
+	{ 136, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/kmem/ion_heap_shrink/enable") } },
+	{ 137, { "chmod", "0666", TALIH_PASS2_ATR("events/kmem/ion_heap_shrink/enable") } },
+	{ 138, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/ion/ion_stat/enable") } },
+	{ 139, { "chmod", "0666", TALIH_PASS2_ATR("events/ion/ion_stat/enable") } },
+	{ 140, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/mm_event/mm_event_record/enable") } },
+	{ 141, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/mm_event/mm_event_record/enable") } },
+	{ 142, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/signal/signal_generate/enable") } },
+	{ 143, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/signal/signal_generate/enable") } },
+	{ 144, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/signal/signal_deliver/enable") } },
+	{ 145, { "chmod", "0666", TALIH_PASS2_ATR("events/signal/signal_deliver/enable") } },
+	{ 146, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/mm_event/mm_event_record/enable") } },
+	{ 147, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/mm_event/mm_event_record/enable") } },
+	{ 148, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/lowmemorykiller/lowmemory_kill/enable") } },
+	{ 149, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/lowmemorykiller/lowmemory_kill/enable") } },
+	{ 150, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/oom/oom_score_adj_update/enable") } },
+	{ 151, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/oom/oom_score_adj_update/enable") } },
+	{ 152, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/oom/mark_victim/enable") } },
+	{ 153, { "chmod", "0666", TALIH_PASS2_ATR("events/oom/mark_victim/enable") } },
+	{ 154, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/task/task_rename/enable") } },
+	{ 155, { "chmod", "0666", TALIH_PASS2_ATR("events/task/task_rename/enable") } },
+	{ 156, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/task/task_newtask/enable") } },
+	{ 157, { "chmod", "0666", TALIH_PASS2_ATR("events/task/task_newtask/enable") } },
+	{ 158, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/gpu_mem/gpu_mem_total/enable") } },
+	{ 159, { "chmod", "0666", TALIH_PASS2_ATR("events/gpu_mem/gpu_mem_total/enable") } },
+	{ 160, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/irq/enable") } },
+	{ 161, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/enable") } },
+	{ 162, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/irq_handler_entry/enable") } },
+	{ 163, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/irq_handler_entry/enable") } },
+	{ 164, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/irq_handler_exit/enable") } },
+	{ 165, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/irq_handler_exit/enable") } },
+	{ 166, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/softirq_entry/enable") } },
+	{ 167, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/softirq_entry/enable") } },
+	{ 168, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/softirq_exit/enable") } },
+	{ 169, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/softirq_exit/enable") } },
+	{ 170, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/softirq_raise/enable") } },
+	{ 171, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/softirq_raise/enable") } },
+	{ 172, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/tasklet_entry/enable") } },
+	{ 173, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/tasklet_entry/enable") } },
+	{ 174, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/tasklet_exit/enable") } },
+	{ 175, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/tasklet_exit/enable") } },
+	{ 176, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/tasklet_hi_entry/enable") } },
+	{ 177, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/tasklet_hi_entry/enable") } },
+	{ 178, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/irq/tasklet_hi_exit/enable") } },
+	{ 179, { "chmod", "0666", TALIH_PASS2_ATR("events/irq/tasklet_hi_exit/enable") } },
+	{ 180, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/ipi/enable") } },
+	{ 181, { "chmod", "0666", TALIH_PASS2_ATR("events/ipi/enable") } },
+	{ 182, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/ipi/ipi_entry/enable") } },
+	{ 183, { "chmod", "0666", TALIH_PASS2_ATR("events/ipi/ipi_entry/enable") } },
+	{ 184, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/ipi/ipi_exit/enable") } },
+	{ 185, { "chmod", "0666", TALIH_PASS2_ATR("events/ipi/ipi_exit/enable") } },
+	{ 186, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/ipi/ipi_raise/enable") } },
+	{ 187, { "chmod", "0666", TALIH_PASS2_ATR("events/ipi/ipi_raise/enable") } },
+	{ 188, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/clk/clk_enable/enable") } },
+	{ 189, { "chmod", "0666", TALIH_PASS2_ATR("events/clk/clk_disable/enable") } },
+	{ 190, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/clk/clk_disable/enable") } },
+	{ 191, { "chmod", "0666", TALIH_PASS2_ATR("events/clk/clk_enable/enable") } },
+	{ 192, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/clk/clk_set_rate/enable") } },
+	{ 193, { "chmod", "0666", TALIH_PASS2_ATR("events/clk/clk_set_rate/enable") } },
+	{ 194, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/printk/console/enable") } },
+	{ 195, { "chmod", "0666", TALIH_PASS2_ATR("events/printk/console/enable") } },
+	{ 197, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/bpf_trace/bpf_trace_printk/enable") } },
+	{ 198, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/bpf_trace/bpf_trace_printk/enable") } },
+	{ 203, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/f2fs/f2fs_get_data_block/enable") } },
+	{ 204, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/f2fs/f2fs_get_data_block/enable") } },
+	{ 205, { "chmod", "0666", TALIH_PASS2_ATR("events/f2fs/f2fs_iget/enable") } },
+	{ 206, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/f2fs/f2fs_iget/enable") } },
+	{ 207, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/f2fs/f2fs_sync_file_enter/enable") } },
+	{ 208, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/f2fs/f2fs_sync_file_enter/enable") } },
+	{ 209, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/f2fs/f2fs_sync_file_exit/enable") } },
+	{ 210, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/f2fs/f2fs_sync_file_exit/enable") } },
+	{ 211, { "chmod", "0666", TALIH_PASS2_ATR("events/f2fs/f2fs_write_begin/enable") } },
+	{ 212, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/f2fs/f2fs_write_begin/enable") } },
+	{ 213, { "chmod", "0666", TALIH_PASS2_ATR("events/f2fs/f2fs_write_end/enable") } },
+	{ 214, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/f2fs/f2fs_write_end/enable") } },
+	{ 215, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/ext4/ext4_da_write_begin/enable") } },
+	{ 216, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_da_write_begin/enable") } },
+	{ 217, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/ext4/ext4_da_write_end/enable") } },
+	{ 218, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_da_write_end/enable") } },
+	{ 219, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/ext4/ext4_es_lookup_extent_enter/enable") } },
+	{ 220, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_es_lookup_extent_enter/enable") } },
+	{ 221, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/ext4/ext4_es_lookup_extent_exit/enable") } },
+	{ 222, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_es_lookup_extent_exit/enable") } },
+	{ 223, { "chmod", "0666", TALIH_PASS2_ATR("events/ext4/ext4_load_inode/enable") } },
+	{ 224, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_load_inode/enable") } },
+	{ 225, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/ext4/ext4_sync_file_enter/enable") } },
+	{ 226, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_sync_file_enter/enable") } },
+	{ 227, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/ext4/ext4_sync_file_exit/enable") } },
+	{ 228, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ext4/ext4_sync_file_exit/enable") } },
+	{ 229, { "chmod", "0666", TALIH_PASS2_ATR("events/block/block_rq_issue/enable") } },
+	{ 230, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/block/block_rq_issue/enable") } },
+	{ 231, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/block/block_rq_complete/enable") } },
+	{ 232, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/block/block_rq_complete/enable") } },
+	{ 234, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/block/block_rq_insert/enable") } },
+	{ 235, { "chmod", "0666", TALIH_PASS2_ATR("events/block/block_rq_insert/enable") } },
+	{ 236, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/block/block_bio_remap/enable") } },
+	{ 237, { "chmod", "0666", TALIH_PASS2_ATR("events/block/block_bio_remap/enable") } },
+	{ 238, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/block/block_bio_queue/enable") } },
+	{ 239, { "chmod", "0666", TALIH_PASS2_ATR("events/block/block_bio_queue/enable") } },
+	{ 240, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/block/block_bio_complete/enable") } },
+	{ 241, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/block/block_bio_complete/enable") } },
+	{ 242, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/ufs/ufshcd_command/enable") } },
+	{ 243, { "chmod", "0666", TALIH_PASS2_ATR("events/ufs/ufshcd_command/enable") } },
+	{ 247, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/filemap/mm_filemap_add_to_page_cache/enable") } },
+	{ 248, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/filemap/mm_filemap_add_to_page_cache/enable") } },
+	{ 249, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/filemap/mm_filemap_delete_from_page_cache/enable") } },
+	{ 250, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/filemap/mm_filemap_delete_from_page_cache/enable") } },
+	{ 253, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/thermal/thermal_temperature/enable") } },
+	{ 254, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/thermal/thermal_temperature/enable") } },
+	{ 255, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/thermal/cdev_update/enable") } },
+	{ 256, { "chmod", "0666", TALIH_PASS2_ATR("events/thermal/cdev_update/enable") } },
+	{ 259, { "chmod", "0666", TALIH_PASS2_ATR_DBG("trace") } },
+	{ 260, { "chmod", "0666", TALIH_PASS2_ATR("trace") } },
+	{ 265, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu0/trace") } },
+	{ 266, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu0/trace") } },
+	{ 267, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu1/trace") } },
+	{ 268, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu1/trace") } },
+	{ 269, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu2/trace") } },
+	{ 270, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu2/trace") } },
+	{ 271, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu3/trace") } },
+	{ 272, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu3/trace") } },
+	{ 273, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu4/trace") } },
+	{ 274, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu4/trace") } },
+	{ 275, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu5/trace") } },
+	{ 276, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu5/trace") } },
+	{ 277, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu6/trace") } },
+	{ 278, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu6/trace") } },
+	{ 279, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu7/trace") } },
+	{ 280, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu7/trace") } },
+	{ 281, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu8/trace") } },
+	{ 282, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu8/trace") } },
+	{ 283, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu9/trace") } },
+	{ 284, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu9/trace") } },
+	{ 285, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu10/trace") } },
+	{ 286, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu10/trace") } },
+	{ 287, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu11/trace") } },
+	{ 288, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu11/trace") } },
+	{ 289, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu12/trace") } },
+	{ 290, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu12/trace") } },
+	{ 291, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu13/trace") } },
+	{ 292, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu13/trace") } },
+	{ 293, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu14/trace") } },
+	{ 294, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu14/trace") } },
+	{ 295, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu15/trace") } },
+	{ 296, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu15/trace") } },
+	{ 297, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu16/trace") } },
+	{ 298, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu16/trace") } },
+	{ 299, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu17/trace") } },
+	{ 300, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu17/trace") } },
+	{ 301, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu18/trace") } },
+	{ 302, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu18/trace") } },
+	{ 303, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu19/trace") } },
+	{ 304, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu19/trace") } },
+	{ 305, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu20/trace") } },
+	{ 306, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu20/trace") } },
+	{ 307, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu21/trace") } },
+	{ 308, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu21/trace") } },
+	{ 309, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu22/trace") } },
+	{ 310, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu22/trace") } },
+	{ 311, { "chmod", "0666", TALIH_PASS2_ATR_DBG("per_cpu/cpu23/trace") } },
+	{ 312, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu23/trace") } },
+	{ 315, { "chmod", "0666", TALIH_PASS2_ATR("synthetic_events") } },
+	{ 316, { "chmod", "0666", TALIH_PASS2_ATR_DBG("synthetic_events") } },
+};
+
 static const struct talih_pass2_rc_command talih_pass2_sdcard_system = {
 	349, { "symlink", TALIH_PASS2_SDCARD_TARGET, TALIH_PASS2_SDCARD_PATH },
 };
@@ -2413,6 +2830,12 @@ static struct {
 	bool o_path, seen, cmdline_vetoed, cmdline_error_matched;
 } talih_pass2_meta;
 static unsigned int talih_pass2_tail_next, talih_pass2_camera_next, talih_pass2_init_end_next;
+static unsigned int talih_pass2_late_next;
+static struct {
+	const struct talih_pass2_rc_command *entry;
+	struct path root, node;
+	bool present, seen;
+} talih_pass2_trace_mode;
 static int talih_pass2_tail_setprop_result;
 static int talih_pass2_lockstate_reply;
 static struct callback_head talih_pass2_lockstate_work;
@@ -3736,9 +4159,37 @@ static const struct talih_pass2_meta_profile *talih_pass2_meta_match(const char 
 	return strcmp(name, profile->name) ? NULL : profile;
 }
 
+static bool talih_pass2_trace_match(const char *name)
+{
+	const struct talih_pass2_rc_command *entry;
+
+	/* 等准备阶段发布已固定的 tracefs 对象。 */
+	entry = smp_load_acquire(&talih_pass2_trace_mode.entry);
+	return entry && name && !strcmp(name, entry->args[2]);
+}
+
+static int talih_pass2_trace_lookup(struct path *path, int result, bool o_path)
+{
+	bool bound = task_pid_nr(current) == 1 &&
+		     current->mm == READ_ONCE(talih_pass2_second_mm) && o_path;
+	bool present = READ_ONCE(talih_pass2_trace_mode.present);
+
+	if (!result) {
+		if (!bound || !present || !path_equal(path, &talih_pass2_trace_mode.node)) {
+			path_put(path);
+			return -EPERM;
+		}
+	} else if (!bound || present || result != -ENOENT) {
+		return result;
+	}
+	/* 只认原生、无跟随的 O_PATH 查找；不把预查找当成回执。 */
+	smp_store_release(&talih_pass2_trace_mode.seen, true);
+	return result;
+}
+
 bool talih_pass2_meta_window(const char *name)
 {
-	return talih_pass2_meta_match(name) != NULL;
+	return talih_pass2_meta_match(name) || talih_pass2_trace_match(name);
 }
 
 int talih_pass2_check_meta_lookup(const char *name, struct path *path, int result, bool o_path)
@@ -3748,6 +4199,8 @@ int talih_pass2_check_meta_lookup(const char *name, struct path *path, int resul
 	bool bound;
 	int ret;
 
+	if (talih_pass2_trace_match(name))
+		return talih_pass2_trace_lookup(path, result, o_path);
 	if (!profile)
 		return result;
 	bound = current == READ_ONCE(talih_pass2_meta.task) &&
@@ -4526,6 +4979,188 @@ static void talih_pass2_finish_init_end(unsigned int i, u32 tag)
 	talih_pass2_init_end_next++;
 }
 
+static int talih_pass2_late_node(const char *name, unsigned long magic)
+{
+	struct path path;
+	int ret = kern_path(name, 0, &path);
+
+	if (ret)
+		return ret;
+	if (!d_is_reg(path.dentry) || path.dentry->d_sb->s_magic != magic)
+		ret = -EXDEV;
+	path_put(&path);
+	return ret;
+}
+
+static int talih_pass2_trace_root(struct path *root, bool compat)
+{
+	struct path alias;
+	int ret;
+
+	if (compat) {
+		/* 诊断配置未启用 debugfs，不为旧别名制造或触发挂载。 */
+		ret = kern_path(TALIH_PASS2_TRACE_COMPAT, 0, &alias);
+		if (!ret) {
+			path_put(&alias);
+			return -EXDEV;
+		}
+		if (ret != -ENOENT)
+			return ret;
+	}
+	ret = kern_path(TALIH_PASS2_TRACE_ROOT, 0, root);
+	if (ret)
+		return ret;
+	if (!d_is_dir(root->dentry) || root->dentry != root->mnt->mnt_root ||
+	    root->dentry != root->dentry->d_sb->s_root ||
+	    root->dentry->d_sb->s_magic != TRACEFS_MAGIC) {
+		path_put(root);
+		return -EXDEV;
+	}
+	return 0;
+}
+
+static bool talih_pass2_trace_compat(const char *name)
+{
+	return !strncmp(name, TALIH_PASS2_TRACE_COMPAT "/", sizeof(TALIH_PASS2_TRACE_COMPAT));
+}
+
+static int talih_pass2_prepare_trace(const struct talih_pass2_rc_command *entry)
+{
+	const char *name = entry->args[2];
+	bool compat = talih_pass2_trace_compat(name);
+	struct path *root = &talih_pass2_trace_mode.root;
+	struct path *node = &talih_pass2_trace_mode.node;
+	int ret;
+
+	if (READ_ONCE(talih_pass2_trace_mode.entry) ||
+	    (!compat && strncmp(name, TALIH_PASS2_TRACE_ROOT "/", sizeof(TALIH_PASS2_TRACE_ROOT))))
+		return -EXDEV;
+	ret = talih_pass2_trace_root(root, compat);
+	if (ret)
+		return ret;
+	ret = kern_path(name, 0, node);
+	if (!ret && (compat || !d_is_reg(node->dentry) || node->mnt != root->mnt ||
+		     !is_subdir(node->dentry, root->dentry))) {
+		path_put(node);
+		ret = -EXDEV;
+	}
+	if (ret && ret != -ENOENT) {
+		path_put(root);
+		return ret;
+	}
+	talih_pass2_trace_mode.present = !ret;
+	talih_pass2_trace_mode.seen = false;
+	/* 发布精确目标，才让原生 O_PATH 取引用。 */
+	smp_store_release(&talih_pass2_trace_mode.entry, entry);
+	return 0;
+}
+
+static int talih_pass2_finish_trace(const struct talih_pass2_rc_command *entry, u32 tag)
+{
+	const char *name = entry->args[2];
+	bool present = talih_pass2_trace_mode.present;
+	/* 必须有同一条命令的真实 VFS 回执。 */
+	bool seen = smp_load_acquire(&talih_pass2_trace_mode.seen);
+	struct path path, root;
+	unsigned int mode;
+	int ret = -EIO;
+
+	if (READ_ONCE(talih_pass2_trace_mode.entry) != entry)
+		return ret;
+	WRITE_ONCE(talih_pass2_trace_mode.entry, NULL);
+	if (tag || !seen || kstrtouint(entry->args[1], 8, &mode))
+		goto out;
+	ret = talih_pass2_trace_root(&root, talih_pass2_trace_compat(name));
+	if (ret)
+		goto out;
+	if (!path_equal(&root, &talih_pass2_trace_mode.root)) {
+		ret = -EXDEV;
+		goto out_root;
+	}
+	ret = kern_path(name, 0, &path);
+	if (ret == -ENOENT && !present) {
+		ret = 0;
+	} else if (!ret) {
+		if (!present || !path_equal(&path, &talih_pass2_trace_mode.node) ||
+		    (READ_ONCE(d_inode(path.dentry)->i_mode) & S_IALLUGO) != mode)
+			ret = -EXDEV;
+		path_put(&path);
+	}
+out_root:
+	path_put(&root);
+out:
+	if (present)
+		path_put(&talih_pass2_trace_mode.node);
+	path_put(&talih_pass2_trace_mode.root);
+	pr_info("TALIH_PASS2_DIAG: atrace line=%u lookup=%d tag=%u boundary=%d\n",
+		entry->line, seen ? (present ? 0 : -ENOENT) : -EINPROGRESS, tag, ret);
+	return ret;
+}
+
+static const char *talih_pass2_late_source(unsigned int i)
+{
+	if (i < TALIH_PASS2_LATE_VENDOR)
+		return TALIH_PASS2_MAIN_RC;
+	if (i < TALIH_PASS2_LATE_ATRACE)
+		return talih_pass2_rc_profiles[TALIH_PASS2_VENDOR_HW].path;
+	return TALIH_PASS2_ATRACE_RC;
+}
+
+static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
+				   unsigned long begin, unsigned long end,
+				   bool subcontext, u16 *id)
+{
+	const struct talih_pass2_rc_profile *vendor =
+		&talih_pass2_rc_profiles[TALIH_PASS2_VENDOR_HW];
+	unsigned int i = talih_pass2_late_next;
+	const struct talih_pass2_rc_command *entry;
+	const char *source;
+	int ret = 0;
+
+	if (i >= ARRAY_SIZE(talih_pass2_late_commands) ||
+	    subcontext != (i >= TALIH_PASS2_LATE_VENDOR && i < TALIH_PASS2_LATE_ATRACE))
+		return -ECANCELED;
+	entry = &talih_pass2_late_commands[i];
+	source = talih_pass2_late_source(i);
+	if (!talih_pass2_match_rc(entry, action, cmd, begin, end, source))
+		return -ECANCELED;
+	*id = TALIH_PASS2_LATE_START + i;
+	if (!i)
+		ret = talih_pass2_verify_rc(source, 76289, 0x9c8091a1);
+	else if (i == TALIH_PASS2_LATE_VENDOR)
+		ret = talih_pass2_verify_rc(source, vendor->size, vendor->crc);
+	else if (i == TALIH_PASS2_LATE_ATRACE)
+		ret = talih_pass2_verify_rc(source, 30363, 0x1120a114);
+	if (ret)
+		return ret;
+	if (i >= TALIH_PASS2_LATE_ATRACE && !strcmp(entry->args[0], "chmod"))
+		return talih_pass2_prepare_trace(entry);
+	if (!strcmp(entry->args[0], "write"))
+		return talih_pass2_late_node(entry->args[1], i == TALIH_PASS2_LATE_VENDOR + 1 ?
+					    SYSFS_MAGIC : PROC_SUPER_MAGIC);
+	return 0;
+}
+
+static void talih_pass2_finish_late(unsigned int i, u32 tag)
+{
+	const struct talih_pass2_rc_command *entry;
+	int ret;
+
+	if (i != talih_pass2_late_next || i >= ARRAY_SIZE(talih_pass2_late_commands))
+		talih_pass2_stop_service(-EIO);
+	entry = &talih_pass2_late_commands[i];
+	ret = tag ? -EIO : 0;
+	if (i >= TALIH_PASS2_LATE_ATRACE && !strcmp(entry->args[0], "chmod"))
+		ret = talih_pass2_finish_trace(entry, tag);
+	else
+		pr_info("TALIH_PASS2_DIAG: late-init file=%s line=%u tag=%u boundary=%d\n",
+			kbasename(talih_pass2_late_source(i)), entry->line, tag, ret);
+	if (ret)
+		talih_pass2_stop_service(ret);
+	if (++talih_pass2_late_next == ARRAY_SIZE(talih_pass2_late_commands))
+		pr_info("TALIH_PASS2_DIAG: late-init batch done=%u\n", talih_pass2_late_next);
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -4664,9 +5299,11 @@ static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 						   subcontext, &id);
 		else if (talih_pass2_camera_next < ARRAY_SIZE(talih_pass2_camera_commands))
 			ret = talih_pass2_prepare_camera(action, cmd, begin, end, subcontext, &id);
-		else
+		else if (talih_pass2_init_end_next < ARRAY_SIZE(talih_pass2_init_end_commands))
 			ret = talih_pass2_prepare_init_end(action, cmd, begin, end,
 							  subcontext, &id);
+		else
+			ret = talih_pass2_prepare_late(action, cmd, begin, end, subcontext, &id);
 	} else if (!subcontext && phase == TALIH_PASS2_MANAGER_INIT && line >= 567 &&
 		   line <= 572 && talih_pass2_phase_last == (line == 567 ? 564 : line - 1) &&
 		   talih_pass2_match_rc(&talih_pass2_vm_commands[line - 567], action, cmd,
@@ -5103,6 +5740,11 @@ static void talih_pass2_followup_return(u32 tag)
 	int bssl = talih_pass2_bssl_index(line);
 	bool accepted_error = false;
 
+	if (line >= TALIH_PASS2_LATE_START) {
+		talih_pass2_finish_late(line - TALIH_PASS2_LATE_START, tag);
+		talih_pass2_followup_line = 0;
+		return;
+	}
 	if (line >= TALIH_PASS2_INIT_END_START) {
 		talih_pass2_finish_init_end(line - TALIH_PASS2_INIT_END_START, tag);
 		talih_pass2_followup_line = 0;
@@ -5382,6 +6024,13 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
 			talih_pass2_note_native_error("start", line, 0, NULL);
+		} else if (line >= TALIH_PASS2_LATE_START) {
+			unsigned int i = line - TALIH_PASS2_LATE_START;
+
+			if (i < ARRAY_SIZE(talih_pass2_late_commands))
+				talih_pass2_note_native_error("late-init",
+							     talih_pass2_late_commands[i].line,
+							     0, NULL);
 		} else if (line >= TALIH_PASS2_INIT_END_START) {
 			unsigned int i = line - TALIH_PASS2_INIT_END_START;
 
