@@ -6342,8 +6342,7 @@ static bool talih_pass2_match_absent_error(const struct talih_pass2_rc_command *
 		    !native_code)
 			code = 0;
 		scnprintf(text, sizeof(text),
-			  "Could not write to output file '%s': Unable to write to file '%s': open() failed",
-			  name, name);
+			  "Could not write to output file '%s': open() failed", name);
 	} else {
 		scnprintf(text, sizeof(text), "Unable to write to file '%s': open() failed", name);
 	}
