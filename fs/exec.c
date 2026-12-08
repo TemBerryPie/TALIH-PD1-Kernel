@@ -5181,7 +5181,7 @@ int talih_pass2_check_absent_parent(const char *name, const struct path *parent)
 }
 
 int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
-				 const struct dentry *leaf)
+				 struct dentry *leaf)
 {
 	int ret;
 

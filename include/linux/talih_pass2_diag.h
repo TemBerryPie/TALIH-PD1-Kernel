@@ -39,7 +39,7 @@ void talih_pass2_note_aee_open(const char *name, int result);
 int talih_pass2_begin_absent_open(const char *name, int flags);
 int talih_pass2_check_absent_parent(const char *name, const struct path *parent);
 int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
-				 const struct dentry *leaf);
+				 struct dentry *leaf);
 void talih_pass2_note_absent_no_create(const char *name);
 void talih_pass2_note_absent_result(const char *name, int result);
 bool talih_pass2_apexd_scope(void);
@@ -346,7 +346,7 @@ static inline int talih_pass2_check_absent_parent(const char *name,
 }
 
 static inline int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
-					       const struct dentry *leaf)
+					       struct dentry *leaf)
 {
 	return 0;
 }
