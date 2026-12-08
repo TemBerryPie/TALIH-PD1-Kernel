@@ -45,7 +45,7 @@ void talih_pass2_note_absent_result(const char *name, int result);
 int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *parent);
 int talih_pass2_guard_camera_limit_open(const struct file *file, int result);
 int talih_pass2_check_camera_limit_file(const struct file *file);
-void talih_pass2_note_camera_limit(int result);
+void talih_pass2_note_camera_limit(int result, bool attempted);
 struct cgroup_subsys_state;
 struct kernfs_open_file;
 struct cgroup_subsys_state *talih_pass2_lock_camera_limit(struct kernfs_open_file *of);
@@ -378,7 +378,7 @@ static inline int talih_pass2_guard_camera_limit_open(const struct file *file, i
 	return result;
 }
 
-static inline void talih_pass2_note_camera_limit(int result)
+static inline void talih_pass2_note_camera_limit(int result, bool attempted)
 {
 }
 

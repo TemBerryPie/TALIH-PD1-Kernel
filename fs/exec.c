@@ -5363,6 +5363,7 @@ static struct {
 	struct dentry *parent;
 	struct inode *inode;
 	bool active;
+	bool attempted;
 	int result;
 } talih_pass2_camera_limit;
 
@@ -5409,10 +5410,13 @@ int talih_pass2_guard_camera_limit_open(const struct file *file, int result)
 	return ret < 0 ? ret : 0;
 }
 
-void talih_pass2_note_camera_limit(int result)
+void talih_pass2_note_camera_limit(int result, bool attempted)
 {
-	if (talih_pass2_camera_limit_scope())
-		WRITE_ONCE(talih_pass2_camera_limit.result, result);
+	if (!talih_pass2_camera_limit_scope() ||
+	    READ_ONCE(talih_pass2_camera_limit.result) != -EINPROGRESS)
+		return;
+	WRITE_ONCE(talih_pass2_camera_limit.attempted, attempted);
+	WRITE_ONCE(talih_pass2_camera_limit.result, result);
 }
 
 static int talih_pass2_prepare_camera_limit(void)
@@ -5427,6 +5431,7 @@ static int talih_pass2_prepare_camera_limit(void)
 		return ret;
 	talih_pass2_camera_limit.parent = dget_parent(talih_pass2_camera_limit.path.dentry);
 	talih_pass2_camera_limit.inode = d_inode(talih_pass2_camera_limit.path.dentry);
+	WRITE_ONCE(talih_pass2_camera_limit.attempted, false);
 	WRITE_ONCE(talih_pass2_camera_limit.result, -EINPROGRESS);
 	/* 持有对象引用后发布窗口，关闭前都不释放。 */
 	smp_store_release(&talih_pass2_camera_limit.active, true);
@@ -5436,9 +5441,12 @@ static int talih_pass2_prepare_camera_limit(void)
 static int talih_pass2_finish_camera_limit(u32 tag)
 {
 	int result = READ_ONCE(talih_pass2_camera_limit.result);
-	int ret = tag || result == -EINPROGRESS ? -EIO : result;
+	bool attempted = READ_ONCE(talih_pass2_camera_limit.attempted);
+	int ret = result;
 	struct path path;
 
+	if (result == -EINPROGRESS || (!result && (!attempted || tag)))
+		ret = -EIO;
 	WRITE_ONCE(talih_pass2_camera_limit.active, false);
 	if (!ret) {
 		ret = talih_pass2_camera_path(TALIH_PASS2_CAMERA_HARD_LIMIT, S_IFREG,
@@ -5451,8 +5459,8 @@ static int talih_pass2_finish_camera_limit(u32 tag)
 	}
 	dput(talih_pass2_camera_limit.parent);
 	path_put(&talih_pass2_camera_limit.path);
-	pr_info("TALIH_PASS2_DIAG: late camera hard limit result=%d tag=%u boundary=%d\n",
-		result, tag, ret);
+	pr_info("TALIH_PASS2_DIAG: late camera hard limit result=%d attempted=%d tag=%u boundary=%d\n",
+		result, attempted, tag, ret);
 	return ret;
 }
 

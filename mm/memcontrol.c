@@ -2554,7 +2554,7 @@ static int mem_cgroup_resize_limit(struct mem_cgroup *memcg,
 		mutex_unlock(&memcg_limit_mutex);
 
 		if (direct) {
-			talih_pass2_note_camera_limit(ret ?: (actual == limit ? 0 : -EIO));
+			talih_pass2_note_camera_limit(ret ?: (actual == limit ? 0 : -EIO), true);
 			pr_info("TALIH_PASS2_DIAG: late camera hard limit direct=%d old=%lu target=%lu actual=%lu\n",
 				ret, old_limit, limit, actual);
 			break;
@@ -3118,15 +3118,21 @@ static ssize_t mem_cgroup_write(struct kernfs_open_file *of,
 
 	buf = strstrip(buf);
 	ret = page_counter_memparse(buf, "-1", &nr_pages);
-	if (ret)
+	if (ret) {
+		talih_pass2_note_camera_limit(ret, false);
 		return ret;
+	}
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 	ret = talih_pass2_check_camera_limit_file(of->file);
-	if (ret < 0)
+	if (ret < 0) {
+		talih_pass2_note_camera_limit(ret, false);
 		return ret;
+	}
 	if (ret) {
 		ret = mem_cgroup_camera_limit_write(of, nr_pages, off);
+		if (ret)
+			talih_pass2_note_camera_limit(ret, false);
 		pr_info("TALIH_PASS2_DIAG: late camera hard limit write result=%d\n", ret);
 		return ret ?: nbytes;
 	}
