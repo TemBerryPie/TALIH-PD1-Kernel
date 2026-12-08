@@ -44,6 +44,8 @@ void talih_pass2_note_absent_no_create(const char *name);
 void talih_pass2_note_absent_result(const char *name, int result);
 int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *parent);
 int talih_pass2_guard_camera_limit_open(const struct file *file, int result);
+int talih_pass2_begin_camera_oom_open(const char *name, int flags);
+void talih_pass2_note_camera_oom_open(const char *name, int result);
 int talih_pass2_check_camera_limit_file(const struct file *file);
 void talih_pass2_note_camera_limit(int result, bool attempted);
 struct cgroup_subsys_state;
@@ -376,6 +378,15 @@ static inline int talih_pass2_guard_camera_limit_parent(const char *name,
 static inline int talih_pass2_guard_camera_limit_open(const struct file *file, int result)
 {
 	return result;
+}
+
+static inline int talih_pass2_begin_camera_oom_open(const char *name, int flags)
+{
+	return 0;
+}
+
+static inline void talih_pass2_note_camera_oom_open(const char *name, int result)
+{
 }
 
 static inline void talih_pass2_note_camera_limit(int result, bool attempted)

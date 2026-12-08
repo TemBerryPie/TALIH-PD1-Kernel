@@ -2003,6 +2003,7 @@ static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
 #define TALIH_PASS2_LATE_CAMERA 307
 #define TALIH_PASS2_MEMCG_LIMIT "/dev/memcg/camera/limit"
 #define TALIH_PASS2_CAMERA_HARD_LIMIT TALIH_PASS2_MEMCG_LIMIT "/memory.limit_in_bytes"
+#define TALIH_PASS2_CAMERA_OOM TALIH_PASS2_MEMCG_LIMIT "/memory.oom_control"
 #define TALIH_PASS2_UCLAMP_DIR "/dev/cpuctl/camera-daemon/limit-level3"
 #define TALIH_PASS2_UCLAMP_MIN TALIH_PASS2_UCLAMP_DIR "/cpu.uclamp.min"
 #define TALIH_PASS2_SYNTH_CONFIG "/system/etc/ftrace_synthetic_events.conf"
@@ -2449,6 +2450,7 @@ static const struct talih_pass2_rc_command talih_pass2_late_commands[] = {
 	{ 145, { "write", "/dev/memcg/camera/provider/memory.soft_limit_in_bytes",
 		 "36818038505472" } },
 	{ 146, { "write", TALIH_PASS2_CAMERA_HARD_LIMIT, "300m" } },
+	{ 147, { "write", TALIH_PASS2_CAMERA_OOM, "1" } },
 };
 
 static const struct talih_pass2_rc_command talih_pass2_sdcard_system = {
@@ -5362,9 +5364,15 @@ static struct {
 	struct path path;
 	struct dentry *parent;
 	struct inode *inode;
+	const char *name;
 	bool active;
 	bool attempted;
+	bool oom;
+	bool open_started;
+	bool native_error;
 	int result;
+	int lsm_result;
+	int open_result;
 } talih_pass2_camera_limit;
 
 static bool talih_pass2_camera_limit_scope(void)
@@ -5375,13 +5383,32 @@ static bool talih_pass2_camera_limit_scope(void)
 	return smp_load_acquire(&talih_pass2_camera_limit.active);
 }
 
+int talih_pass2_begin_camera_oom_open(const char *name, int flags)
+{
+	unsigned int mask = O_ACCMODE | O_NOFOLLOW | O_PATH | __O_TMPFILE |
+			    O_EXCL | O_APPEND | O_CREAT | O_TRUNC;
+
+	if (!talih_pass2_camera_limit_scope() || !talih_pass2_camera_limit.oom ||
+	    strcmp(name, talih_pass2_camera_limit.name))
+		return 0;
+	if (talih_pass2_camera_limit.open_started) {
+		WRITE_ONCE(talih_pass2_camera_limit.open_result, -EALREADY);
+		return -EALREADY;
+	}
+	talih_pass2_camera_limit.open_started = true;
+	if ((flags & mask) != (O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC))
+		return -EPERM;
+	return 0;
+}
+
 int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *parent)
 {
 	const struct inode_operations *ops;
 
 	if (!talih_pass2_camera_limit_scope())
 		return 0;
-	if (strcmp(name, TALIH_PASS2_CAMERA_HARD_LIMIT) ||
+	if ((talih_pass2_camera_limit.oom && !talih_pass2_camera_limit.open_started) ||
+	    strcmp(name, talih_pass2_camera_limit.name) ||
 	    parent->mnt != talih_pass2_camera_limit.path.mnt ||
 	    parent->dentry != talih_pass2_camera_limit.parent)
 		return -EXDEV;
@@ -5389,7 +5416,7 @@ int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *p
 	return ops->create || ops->atomic_open ? -EXDEV : 0;
 }
 
-int talih_pass2_check_camera_limit_file(const struct file *file)
+static int talih_pass2_check_camera_file(const struct file *file)
 {
 	if (!talih_pass2_camera_limit_scope())
 		return 0;
@@ -5400,37 +5427,65 @@ int talih_pass2_check_camera_limit_file(const struct file *file)
 	return READ_ONCE(talih_pass2_camera_limit.result) == -EINPROGRESS ? 1 : -EALREADY;
 }
 
+int talih_pass2_check_camera_limit_file(const struct file *file)
+{
+	int ret = talih_pass2_check_camera_file(file);
+
+	return ret > 0 && talih_pass2_camera_limit.oom ? -EPERM : ret;
+}
+
 int talih_pass2_guard_camera_limit_open(const struct file *file, int result)
 {
 	int ret;
 
-	if (result || !(file->f_mode & FMODE_WRITE))
+	if (!(file->f_mode & FMODE_WRITE))
 		return result;
-	ret = talih_pass2_check_camera_limit_file(file);
-	return ret < 0 ? ret : 0;
+	ret = talih_pass2_check_camera_file(file);
+	if (ret > 0 && talih_pass2_camera_limit.oom) {
+		if (!talih_pass2_camera_limit.open_started)
+			return result ?: -EPERM;
+		/* 保留原生拒绝；通过安全检查也不调用目标文件的 f_op。 */
+		WRITE_ONCE(talih_pass2_camera_limit.lsm_result, result);
+		WRITE_ONCE(talih_pass2_camera_limit.result, result ?: -EPERM);
+		return result ?: -EPERM;
+	}
+	return result ?: (ret < 0 ? ret : 0);
+}
+
+void talih_pass2_note_camera_oom_open(const char *name, int result)
+{
+	if (talih_pass2_camera_limit_scope() && talih_pass2_camera_limit.oom &&
+	    talih_pass2_camera_limit.open_started && !strcmp(name, talih_pass2_camera_limit.name))
+		WRITE_ONCE(talih_pass2_camera_limit.open_result, result);
 }
 
 void talih_pass2_note_camera_limit(int result, bool attempted)
 {
-	if (!talih_pass2_camera_limit_scope() ||
+	if (!talih_pass2_camera_limit_scope() || talih_pass2_camera_limit.oom ||
 	    READ_ONCE(talih_pass2_camera_limit.result) != -EINPROGRESS)
 		return;
 	WRITE_ONCE(talih_pass2_camera_limit.attempted, attempted);
 	WRITE_ONCE(talih_pass2_camera_limit.result, result);
 }
 
-static int talih_pass2_prepare_camera_limit(void)
+static int talih_pass2_prepare_camera_limit(const char *name, bool oom)
 {
 	int ret;
 
 	if (READ_ONCE(talih_pass2_camera_limit.active))
 		return -EBUSY;
-	ret = talih_pass2_camera_path(TALIH_PASS2_CAMERA_HARD_LIMIT, S_IFREG, false,
-				     -1, 0, &talih_pass2_camera_limit.path);
+	ret = talih_pass2_camera_path(name, S_IFREG, false, -1, 0,
+				     &talih_pass2_camera_limit.path);
 	if (ret)
 		return ret;
 	talih_pass2_camera_limit.parent = dget_parent(talih_pass2_camera_limit.path.dentry);
 	talih_pass2_camera_limit.inode = d_inode(talih_pass2_camera_limit.path.dentry);
+	talih_pass2_camera_limit.name = name;
+	talih_pass2_camera_limit.oom = oom;
+	talih_pass2_camera_limit.open_started = false;
+	talih_pass2_camera_limit.native_error = false;
+	talih_pass2_camera_limit.lsm_result = -EINPROGRESS;
+	talih_pass2_camera_limit.open_result = -EINPROGRESS;
 	WRITE_ONCE(talih_pass2_camera_limit.attempted, false);
 	WRITE_ONCE(talih_pass2_camera_limit.result, -EINPROGRESS);
 	/* 持有对象引用后发布窗口，关闭前都不释放。 */
@@ -5442,25 +5497,43 @@ static int talih_pass2_finish_camera_limit(u32 tag)
 {
 	int result = READ_ONCE(talih_pass2_camera_limit.result);
 	bool attempted = READ_ONCE(talih_pass2_camera_limit.attempted);
+	int lsm = READ_ONCE(talih_pass2_camera_limit.lsm_result);
+	int open = READ_ONCE(talih_pass2_camera_limit.open_result);
+	bool veto = !lsm && result == -EPERM;
 	int ret = result;
 	struct path path;
 
-	if (result == -EINPROGRESS || (!result && (!attempted || tag)))
+	if (!talih_pass2_camera_limit.active)
+		return -EIO;
+	if (talih_pass2_camera_limit.oom) {
+		bool denied = (result == -EACCES || result == -EPERM) && lsm == result;
+
 		ret = -EIO;
+		if (tag == 1 && !attempted && talih_pass2_camera_limit.open_started &&
+		    open == result && (denied || veto) && talih_pass2_camera_limit.native_error)
+			ret = veto ? 0 : result;
+	} else if (result == -EINPROGRESS || (!result && (!attempted || tag))) {
+		ret = -EIO;
+	}
 	WRITE_ONCE(talih_pass2_camera_limit.active, false);
 	if (!ret) {
-		ret = talih_pass2_camera_path(TALIH_PASS2_CAMERA_HARD_LIMIT, S_IFREG,
+		ret = talih_pass2_camera_path(talih_pass2_camera_limit.name, S_IFREG,
 					     false, -1, 0, &path);
 		if (!ret) {
-			if (!path_equal(&path, &talih_pass2_camera_limit.path))
+			if (!path_equal(&path, &talih_pass2_camera_limit.path) ||
+			    d_inode(path.dentry) != talih_pass2_camera_limit.inode)
 				ret = -EXDEV;
 			path_put(&path);
 		}
 	}
 	dput(talih_pass2_camera_limit.parent);
 	path_put(&talih_pass2_camera_limit.path);
-	pr_info("TALIH_PASS2_DIAG: late camera hard limit result=%d attempted=%d tag=%u boundary=%d\n",
-		result, attempted, tag, ret);
+	if (talih_pass2_camera_limit.oom)
+		pr_info("TALIH_PASS2_DIAG: late camera oom open=%d raw=%d veto=%d tag=%u boundary=%d\n",
+			open, lsm, veto, tag, ret);
+	else
+		pr_info("TALIH_PASS2_DIAG: late camera hard limit result=%d attempted=%d tag=%u boundary=%d\n",
+			result, attempted, tag, ret);
 	return ret;
 }
 
@@ -5504,13 +5577,13 @@ static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
 	const char *source;
 	int ret = 0;
 
-	static const struct talih_pass2_rc_command oom_stop = {
-		147, { "write", TALIH_PASS2_MEMCG_LIMIT "/memory.oom_control", "1" },
+	static const struct talih_pass2_rc_command ext_stop = {
+		19, { "mkdir", "/dev/memcg/game", "0750", "system", "system" },
 	};
 
 	if (i == ARRAY_SIZE(talih_pass2_late_commands) && !subcontext &&
-	    talih_pass2_match_rc(&oom_stop, action, cmd, begin, end, TALIH_PASS2_CAMERA_RC))
-		pr_info("TALIH_PASS2_DIAG: late camera oom control remains blocked\n");
+	    talih_pass2_match_rc(&ext_stop, action, cmd, begin, end, TALIH_PASS2_MIUI_EXT_RC))
+		pr_info("TALIH_PASS2_DIAG: late MIUI memcg remains blocked\n");
 	if (i >= ARRAY_SIZE(talih_pass2_late_commands) ||
 	    subcontext != (i >= TALIH_PASS2_LATE_VENDOR && i < TALIH_PASS2_LATE_ATRACE))
 		return -ECANCELED;
@@ -5546,8 +5619,10 @@ static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
 			return talih_pass2_prepare_absent_open(entry);
 		if (entry->line == 146) {
 			talih_pass2_report_limit_snapshot();
-			return talih_pass2_prepare_camera_limit();
+			return talih_pass2_prepare_camera_limit(entry->args[1], false);
 		}
+		if (entry->line == 147)
+			return talih_pass2_prepare_camera_limit(entry->args[1], true);
 		return talih_pass2_check_camera(entry, false);
 	}
 	if (!strcmp(entry->args[0], "write"))
@@ -5577,7 +5652,7 @@ static void talih_pass2_finish_late(unsigned int i, u32 tag)
 		ret = talih_pass2_finish_absent_open(entry, tag);
 	else if (trace)
 		ret = talih_pass2_finish_trace(entry, tag);
-	else if (i >= TALIH_PASS2_LATE_CAMERA && entry->line == 146)
+	else if (i >= TALIH_PASS2_LATE_CAMERA && (entry->line == 146 || entry->line == 147))
 		ret = talih_pass2_finish_camera_limit(tag);
 	else if (!ret && i >= TALIH_PASS2_LATE_CAMERA)
 		ret = talih_pass2_check_camera(entry, true);
@@ -6448,6 +6523,17 @@ static bool talih_pass2_match_late_bootprof_error(u32 line)
 	return talih_pass2_note_native_error("late-init", line, EACCES, message);
 }
 
+static bool talih_pass2_match_camera_oom_error(u32 line)
+{
+	int result = READ_ONCE(talih_pass2_camera_limit.result);
+	const char *message = "Unable to write to file '" TALIH_PASS2_CAMERA_OOM "': open() failed";
+
+	if ((result != -EACCES && result != -EPERM) ||
+	    READ_ONCE(talih_pass2_camera_limit.open_result) != result)
+		message = NULL;
+	return talih_pass2_note_native_error("late-init", line, -result, message);
+}
+
 static bool talih_pass2_match_absent_error(const struct talih_pass2_rc_command *entry)
 {
 	/* 先核真实 open，再读对应的 RC 错误对象。 */
@@ -6497,6 +6583,11 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 			else if (entry && READ_ONCE(talih_pass2_absent.entry) == entry)
 				talih_pass2_absent.native_error =
 					talih_pass2_match_absent_error(entry);
+			else if (entry && i >= TALIH_PASS2_LATE_CAMERA && entry->line == 147 &&
+				 READ_ONCE(talih_pass2_camera_limit.active) &&
+				 talih_pass2_camera_limit.oom)
+				talih_pass2_camera_limit.native_error =
+					talih_pass2_match_camera_oom_error(entry->line);
 			else if (entry)
 				talih_pass2_note_native_error("late-init", entry->line, 0, NULL);
 		} else if (line >= TALIH_PASS2_INIT_END_START) {

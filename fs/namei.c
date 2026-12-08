@@ -3870,6 +3870,9 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	error = talih_pass2_begin_aee_open(pathname->name, op->open_flag);
 	if (error)
 		return ERR_PTR(error);
+	error = talih_pass2_begin_camera_oom_open(pathname->name, op->open_flag);
+	if (error)
+		return ERR_PTR(error);
 	set_nameidata(&nd, dfd, pathname);
 	filp = path_openat(&nd, op, flags | LOOKUP_RCU);
 	if (unlikely(filp == ERR_PTR(-ECHILD)))
@@ -3898,6 +3901,7 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	restore_nameidata();
 	talih_pass2_note_aee_open(pathname->name, PTR_ERR_OR_ZERO(filp));
 	talih_pass2_note_absent_result(pathname->name, PTR_ERR_OR_ZERO(filp));
+	talih_pass2_note_camera_oom_open(pathname->name, PTR_ERR_OR_ZERO(filp));
 	return filp;
 }
 
