@@ -3593,8 +3593,8 @@ static void cgroup_file_release(struct kernfs_open_file *of)
 		cft->release(of);
 }
 
-static ssize_t cgroup_file_write(struct kernfs_open_file *of, char *buf,
-				 size_t nbytes, loff_t off)
+static ssize_t cgroup_file_do_write(struct kernfs_open_file *of, char *buf,
+				    size_t nbytes, loff_t off)
 {
 	struct cgroup_namespace *ns = current->nsproxy->cgroup_ns;
 	struct cgroup *cgrp = of->kn->parent->priv;
@@ -3641,6 +3641,98 @@ static ssize_t cgroup_file_write(struct kernfs_open_file *of, char *buf,
 	}
 
 	return ret ?: nbytes;
+}
+
+#if defined(CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG) && defined(CONFIG_MEMCG)
+static DEFINE_SPINLOCK(talih_pass2_late_miui_write_lock);
+static struct kernfs_node *talih_pass2_late_miui_nodes[TALIH_PASS2_MIUI_CONTROLS];
+static unsigned int talih_pass2_late_miui_writers;
+
+static bool talih_pass2_late_miui_write_candidate(const struct kernfs_node *kn)
+{
+	return !strcmp(kn->name, "cgroup.procs") || !strcmp(kn->name, "tasks") ||
+		!strcmp(kn->name, "memory.max_usage_in_bytes") ||
+		!strcmp(kn->name, "memory.memsw.max_usage_in_bytes");
+}
+
+static bool talih_pass2_late_miui_write_blocked(const struct kernfs_node *kn)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_late_miui_nodes); i++) {
+		if (talih_pass2_late_miui_nodes[i] == kn)
+			return true;
+	}
+	return false;
+}
+
+int talih_pass2_protect_late_miui_nodes(struct kernfs_node * const *nodes)
+{
+	unsigned int i, j;
+	int ret = 0;
+
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_late_miui_nodes); i++) {
+		if (!nodes[i] || kernfs_type(nodes[i]) != KERNFS_FILE ||
+		    !talih_pass2_late_miui_write_candidate(nodes[i]))
+			return -EXDEV;
+		for (j = 0; j < i; j++) {
+			if (nodes[i] == nodes[j])
+				return -EXDEV;
+		}
+	}
+
+	spin_lock(&talih_pass2_late_miui_write_lock);
+	if (talih_pass2_late_miui_writers || talih_pass2_late_miui_nodes[0]) {
+		ret = -EBUSY;
+	} else {
+		/* 拒写引用保留到重启。 */
+		for (i = 0; i < ARRAY_SIZE(talih_pass2_late_miui_nodes); i++) {
+			kernfs_get(nodes[i]);
+			talih_pass2_late_miui_nodes[i] = nodes[i];
+		}
+	}
+	spin_unlock(&talih_pass2_late_miui_write_lock);
+	return ret;
+}
+
+bool talih_pass2_late_miui_node_protected(const struct kernfs_node *kn)
+{
+	bool blocked;
+
+	spin_lock(&talih_pass2_late_miui_write_lock);
+	blocked = kn && talih_pass2_late_miui_write_blocked(kn);
+	spin_unlock(&talih_pass2_late_miui_write_lock);
+	return blocked;
+}
+#endif
+
+static ssize_t cgroup_file_write(struct kernfs_open_file *of, char *buf,
+				 size_t nbytes, loff_t off)
+{
+#if defined(CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG) && defined(CONFIG_MEMCG)
+	if (talih_pass2_late_miui_write_candidate(of->kn)) {
+		ssize_t ret;
+
+		spin_lock(&talih_pass2_late_miui_write_lock);
+		if (talih_pass2_late_miui_write_blocked(of->kn)) {
+			spin_unlock(&talih_pass2_late_miui_write_lock);
+			pr_info_ratelimited("TALIH_PASS2_DIAG: late MIUI content write blocked node=%s pid=%d\n",
+					    of->kn->name, task_pid_nr(current));
+			return -EPERM;
+		}
+		/* 发布前也登记，从检查到原生回调返回没有未计入的写者。 */
+		talih_pass2_late_miui_writers++;
+		spin_unlock(&talih_pass2_late_miui_write_lock);
+
+		ret = cgroup_file_do_write(of, buf, nbytes, off);
+
+		spin_lock(&talih_pass2_late_miui_write_lock);
+		talih_pass2_late_miui_writers--;
+		spin_unlock(&talih_pass2_late_miui_write_lock);
+		return ret;
+	}
+#endif
+	return cgroup_file_do_write(of, buf, nbytes, off);
 }
 
 static unsigned int cgroup_file_poll(struct kernfs_open_file *of,

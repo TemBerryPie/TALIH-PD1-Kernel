@@ -51,7 +51,14 @@ int talih_pass2_begin_late_miui_mkdir(const struct path *parent, const struct de
 					umode_t mode);
 void talih_pass2_note_late_miui_mkdir(int result);
 void talih_pass2_note_late_miui_cgroup(const struct kernfs_node *parent,
-				     struct kernfs_node *child);
+					     struct kernfs_node *child);
+int talih_pass2_guard_late_miui_attr(const struct vfsmount *mnt, struct dentry *dentry,
+				    const struct iattr *attr, int result);
+void talih_pass2_note_late_miui_attr(const struct vfsmount *mnt, struct dentry *dentry,
+				     int result);
+#define TALIH_PASS2_MIUI_CONTROLS 5
+int talih_pass2_protect_late_miui_nodes(struct kernfs_node * const *nodes);
+bool talih_pass2_late_miui_node_protected(const struct kernfs_node *kn);
 int talih_pass2_check_camera_limit_file(const struct file *file);
 void talih_pass2_note_camera_limit(int result, bool attempted);
 struct cgroup_subsys_state;
@@ -411,6 +418,18 @@ static inline void talih_pass2_note_late_miui_mkdir(int result)
 
 static inline void talih_pass2_note_late_miui_cgroup(const struct kernfs_node *parent,
 						   struct kernfs_node *child)
+{
+}
+
+static inline int talih_pass2_guard_late_miui_attr(const struct vfsmount *mnt,
+						  struct dentry *dentry,
+						  const struct iattr *attr, int result)
+{
+	return result;
+}
+
+static inline void talih_pass2_note_late_miui_attr(const struct vfsmount *mnt,
+						   struct dentry *dentry, int result)
 {
 }
 

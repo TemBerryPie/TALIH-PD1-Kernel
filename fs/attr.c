@@ -305,6 +305,7 @@ int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr * 
 
 	error = security_inode_setattr(dentry, attr);
 	error = talih_pass2_guard_cmdline_attr(mnt, dentry, attr, error);
+	error = talih_pass2_guard_late_miui_attr(mnt, dentry, attr, error);
 	if (error)
 		return error;
 	error = try_break_deleg(inode, delegated_inode);
@@ -317,6 +318,7 @@ int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr * 
 		error = inode->i_op->setattr(dentry, attr);
 	else
 		error = simple_setattr(dentry, attr);
+	talih_pass2_note_late_miui_attr(mnt, dentry, error);
 
 	if (!error) {
 		fsnotify_change(dentry, ia_valid);
