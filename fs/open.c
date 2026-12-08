@@ -783,6 +783,7 @@ static int do_dentry_open(struct file *f,
 
 	error = security_file_open(f, cred);
 	error = talih_pass2_guard_aee_file(f, error);
+	error = talih_pass2_guard_camera_limit_open(f, error);
 	if (error)
 		goto cleanup_all;
 

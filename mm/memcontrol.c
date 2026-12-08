@@ -65,6 +65,7 @@
 #include <linux/lockdep.h>
 #include <linux/file.h>
 #include <linux/tracehook.h>
+#include <linux/talih_pass2_diag.h>
 #include "internal.h"
 #include <net/sock.h>
 #include <net/ip.h>
@@ -2496,9 +2497,9 @@ static inline int mem_cgroup_move_swap_account(swp_entry_t entry,
 static DEFINE_MUTEX(memcg_limit_mutex);
 
 static int mem_cgroup_resize_limit(struct mem_cgroup *memcg,
-				   unsigned long limit)
+				   unsigned long limit, bool direct)
 {
-	unsigned long curusage;
+	unsigned long curusage, old_limit = 0, actual = 0;
 	unsigned long oldusage;
 	bool enlarge = false;
 	int retry_count;
@@ -2520,17 +2521,44 @@ static int mem_cgroup_resize_limit(struct mem_cgroup *memcg,
 			break;
 		}
 
-		mutex_lock(&memcg_limit_mutex);
+		if (direct) {
+			/* 持 cgroup 锁时不等待另一处限额更新。 */
+			if (!mutex_trylock(&memcg_limit_mutex))
+				return -EAGAIN;
+		} else {
+			mutex_lock(&memcg_limit_mutex);
+		}
 		if (limit > memcg->memsw.limit) {
 			mutex_unlock(&memcg_limit_mutex);
 			ret = -EINVAL;
 			break;
 		}
+		if (direct) {
+			bool oom;
+
+			spin_lock(&memcg_oom_lock);
+			oom = memcg->under_oom || memcg->oom_lock;
+			spin_unlock(&memcg_oom_lock);
+			old_limit = memcg->memory.limit;
+			if (limit > old_limit || oom || page_counter_read(&memcg->memory) ||
+			    page_counter_read(&memcg->memsw)) {
+				mutex_unlock(&memcg_limit_mutex);
+				return -EBUSY;
+			}
+		}
 		if (limit > memcg->memory.limit)
 			enlarge = true;
 		ret = page_counter_limit(&memcg->memory, limit);
+		if (direct)
+			actual = memcg->memory.limit;
 		mutex_unlock(&memcg_limit_mutex);
 
+		if (direct) {
+			talih_pass2_note_camera_limit(ret ?: (actual == limit ? 0 : -EIO));
+			pr_info("TALIH_PASS2_DIAG: late camera hard limit direct=%d old=%lu target=%lu actual=%lu\n",
+				ret, old_limit, limit, actual);
+			break;
+		}
 		if (!ret)
 			break;
 
@@ -2544,7 +2572,7 @@ static int mem_cgroup_resize_limit(struct mem_cgroup *memcg,
 			oldusage = curusage;
 	} while (retry_count);
 
-	if (!ret && enlarge)
+	if (!direct && !ret && enlarge)
 		memcg_oom_recover(memcg);
 
 	return ret;
@@ -3060,6 +3088,27 @@ out:
  * The user of this function is...
  * RES_LIMIT.
  */
+#ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+static int mem_cgroup_camera_limit_write(struct kernfs_open_file *of,
+					 unsigned long limit, loff_t off)
+{
+	struct cgroup_subsys_state *css;
+	unsigned long type = of_cft(of)->private;
+	int ret;
+
+	if (off || limit != (300UL << 20) >> PAGE_SHIFT ||
+	    MEMFILE_ATTR(type) != RES_LIMIT || MEMFILE_TYPE(type) != _MEM ||
+	    !do_memsw_account())
+		return -EXDEV;
+	css = talih_pass2_lock_camera_limit(of);
+	if (IS_ERR(css))
+		return PTR_ERR(css);
+	ret = mem_cgroup_resize_limit(mem_cgroup_from_css(css), limit, true);
+	talih_pass2_unlock_camera_limit(of);
+	return ret;
+}
+#endif
+
 static ssize_t mem_cgroup_write(struct kernfs_open_file *of,
 				char *buf, size_t nbytes, loff_t off)
 {
@@ -3072,6 +3121,16 @@ static ssize_t mem_cgroup_write(struct kernfs_open_file *of,
 	if (ret)
 		return ret;
 
+#ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
+	ret = talih_pass2_check_camera_limit_file(of->file);
+	if (ret < 0)
+		return ret;
+	if (ret) {
+		ret = mem_cgroup_camera_limit_write(of, nr_pages, off);
+		pr_info("TALIH_PASS2_DIAG: late camera hard limit write result=%d\n", ret);
+		return ret ?: nbytes;
+	}
+#endif
 	switch (MEMFILE_ATTR(of_cft(of)->private)) {
 	case RES_LIMIT:
 		if (mem_cgroup_is_root(memcg)) { /* Can't set limit on root */
@@ -3080,7 +3139,7 @@ static ssize_t mem_cgroup_write(struct kernfs_open_file *of,
 		}
 		switch (MEMFILE_TYPE(of_cft(of)->private)) {
 		case _MEM:
-			ret = mem_cgroup_resize_limit(memcg, nr_pages);
+			ret = mem_cgroup_resize_limit(memcg, nr_pages, false);
 			break;
 		case _MEMSWAP:
 			ret = mem_cgroup_resize_memsw_limit(memcg, nr_pages);

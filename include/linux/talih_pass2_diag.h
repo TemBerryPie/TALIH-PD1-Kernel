@@ -42,6 +42,14 @@ int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
 				 struct dentry *leaf);
 void talih_pass2_note_absent_no_create(const char *name);
 void talih_pass2_note_absent_result(const char *name, int result);
+int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *parent);
+int talih_pass2_guard_camera_limit_open(const struct file *file, int result);
+int talih_pass2_check_camera_limit_file(const struct file *file);
+void talih_pass2_note_camera_limit(int result);
+struct cgroup_subsys_state;
+struct kernfs_open_file;
+struct cgroup_subsys_state *talih_pass2_lock_camera_limit(struct kernfs_open_file *of);
+void talih_pass2_unlock_camera_limit(struct kernfs_open_file *of);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result);
@@ -356,6 +364,21 @@ static inline void talih_pass2_note_absent_no_create(const char *name)
 }
 
 static inline void talih_pass2_note_absent_result(const char *name, int result)
+{
+}
+
+static inline int talih_pass2_guard_camera_limit_parent(const char *name,
+						       const struct path *parent)
+{
+	return 0;
+}
+
+static inline int talih_pass2_guard_camera_limit_open(const struct file *file, int result)
+{
+	return result;
+}
+
+static inline void talih_pass2_note_camera_limit(int result)
 {
 }
 

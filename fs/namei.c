@@ -3552,6 +3552,9 @@ static int do_last(struct nameidata *nd,
 		if (error)
 			return error;
 
+		error = talih_pass2_guard_camera_limit_parent(nd->name->name, &nd->path);
+		if (error)
+			return error;
 		error = talih_pass2_check_absent_parent(nd->name->name, &nd->path);
 		if (error)
 			return error;

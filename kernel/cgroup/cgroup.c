@@ -30,6 +30,7 @@
 
 #include "cgroup-internal.h"
 
+#include <linux/talih_pass2_diag.h>
 #include <linux/cred.h>
 #include <linux/errno.h>
 #include <linux/init_task.h>
@@ -1514,6 +1515,43 @@ struct cgroup *cgroup_kn_lock_live(struct kernfs_node *kn, bool drain_offline)
 	cgroup_kn_unlock(kn);
 	return NULL;
 }
+
+#if defined(CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG) && defined(CONFIG_MEMCG)
+struct cgroup_subsys_state *talih_pass2_lock_camera_limit(struct kernfs_open_file *of)
+{
+	struct cgroup_subsys *ss = of_cft(of)->ss;
+	struct cgroup_subsys_state *expected = of_css(of), *css;
+	struct cgroup *cgrp;
+	bool busy;
+	int ret = -EXDEV;
+
+	if (!ss || ss->id != memory_cgrp_id || !expected)
+		return ERR_PTR(ret);
+	cgrp = cgroup_kn_lock_live(of->kn, false);
+	if (!cgrp)
+		return ERR_PTR(-ENODEV);
+	css = cgroup_css(cgrp, ss);
+	if (cgroup_on_dfl(cgrp) || of->kn->parent->priv != cgrp || css != expected ||
+	    css->cgroup != cgrp || !css->parent || !(css->flags & CSS_ONLINE))
+		goto unlock;
+
+	/* 成员判定与原生迁入、建组使用同一 cgroup 锁。 */
+	spin_lock_irq(&css_set_lock);
+	busy = cgroup_is_populated(cgrp) || cgrp->nr_descendants || cgrp->nr_dying_descendants;
+	spin_unlock_irq(&css_set_lock);
+	if (!busy && !css_has_online_children(css))
+		return css;
+	ret = -EBUSY;
+unlock:
+	cgroup_kn_unlock(of->kn);
+	return ERR_PTR(ret);
+}
+
+void talih_pass2_unlock_camera_limit(struct kernfs_open_file *of)
+{
+	cgroup_kn_unlock(of->kn);
+}
+#endif
 
 static void cgroup_rm_file(struct cgroup *cgrp, const struct cftype *cft)
 {
