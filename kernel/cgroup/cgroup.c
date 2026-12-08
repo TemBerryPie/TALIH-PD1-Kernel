@@ -5241,6 +5241,7 @@ int cgroup_mkdir(struct kernfs_node *parent_kn, const char *name, umode_t mode)
 
 	/* let's create and online css's */
 	kernfs_activate(kn);
+	talih_pass2_note_late_miui_cgroup(parent_kn, kn);
 
 	ret = 0;
 	goto out_unlock;

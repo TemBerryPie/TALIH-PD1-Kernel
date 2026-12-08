@@ -5598,6 +5598,7 @@ static int talih_pass2_check_late_tracing_on(const char *name)
 }
 
 static struct path talih_pass2_late_miui_memcg_root;
+static struct kernfs_node *talih_pass2_late_miui_memcg_child;
 static bool talih_pass2_late_miui_mkdir_active;
 static int talih_pass2_late_miui_mkdir_result;
 
@@ -5633,12 +5634,26 @@ void talih_pass2_note_late_miui_mkdir(int result)
 		WRITE_ONCE(talih_pass2_late_miui_mkdir_result, result);
 }
 
+void talih_pass2_note_late_miui_cgroup(const struct kernfs_node *parent,
+				     struct kernfs_node *child)
+{
+	if (!talih_pass2_late_miui_mkdir_scope() || talih_pass2_late_miui_memcg_child ||
+	    !child || child->parent != parent || strcmp(child->name, "game") ||
+	    parent != kernfs_node_from_dentry(talih_pass2_late_miui_memcg_root.dentry))
+		return;
+	/* 保留 cgroup_mkdir 实际创建的节点，不在 VFS 里重新推断。 */
+	kernfs_get(child);
+	talih_pass2_late_miui_memcg_child = child;
+}
+
 static int talih_pass2_prepare_late_miui_mkdir(const char *name)
 {
+#if defined(CONFIG_CGROUPS) && defined(CONFIG_MEMCG)
 	struct path *root = &talih_pass2_late_miui_memcg_root;
+	struct cgroup *cgrp;
 	int ret;
 
-	if (root->dentry)
+	if (root->dentry || talih_pass2_late_miui_memcg_child)
 		return -EBUSY;
 	ret = talih_pass2_camera_target(name, S_IFDIR, true, -1, 0);
 	if (!ret)
@@ -5648,16 +5663,23 @@ static int talih_pass2_prepare_late_miui_mkdir(const char *name)
 	ret = kern_path("/dev/memcg", LOOKUP_DIRECTORY, root);
 	if (ret)
 		return ret;
-	if (root->dentry == root->mnt->mnt_root && root->dentry == root->dentry->d_sb->s_root &&
-	    root->dentry->d_sb->s_magic == CGROUP_SUPER_MAGIC && !__mnt_is_readonly(root->mnt)) {
-		WRITE_ONCE(talih_pass2_late_miui_mkdir_result, -EINPROGRESS);
-		/* 在运行这一条原生 mkdir 以前固定它的父目录。 */
-		smp_store_release(&talih_pass2_late_miui_mkdir_active, true);
-		return 0;
-	}
+	if (root->dentry != root->mnt->mnt_root || root->dentry != root->dentry->d_sb->s_root ||
+	    root->dentry->d_sb->s_magic != CGROUP_SUPER_MAGIC || __mnt_is_readonly(root->mnt))
+		goto bad_root;
+	cgrp = kernfs_root_from_sb(root->dentry->d_sb)->kn->priv;
+	if (!cgrp || !(READ_ONCE(cgrp->root->subsys_mask) & BIT(memory_cgrp_id)))
+		goto bad_root;
+	WRITE_ONCE(talih_pass2_late_miui_mkdir_result, -EINPROGRESS);
+	/* 在运行这一条原生 mkdir 以前固定它的父目录。 */
+	smp_store_release(&talih_pass2_late_miui_mkdir_active, true);
+	return 0;
+bad_root:
 	path_put(root);
 	root->dentry = NULL;
 	return -EXDEV;
+#else
+	return -EOPNOTSUPP;
+#endif
 }
 
 static int talih_pass2_finish_late_miui_mkdir(const char *name, u32 tag)
@@ -5670,9 +5692,8 @@ static int talih_pass2_finish_late_miui_mkdir(const char *name, u32 tag)
 	if (!root->dentry)
 		return -EIO;
 	WRITE_ONCE(talih_pass2_late_miui_mkdir_active, false);
-	pr_info("TALIH_PASS2_DIAG: late MIUI game mkdir=%d tag=%u
-", ret, tag);
-	if (ret == -EINPROGRESS || (!ret && tag))
+	pr_info("TALIH_PASS2_DIAG: late MIUI game mkdir=%d tag=%u\n", ret, tag);
+	if (ret == -EINPROGRESS || (!ret && (tag || !talih_pass2_late_miui_memcg_child)))
 		ret = -EIO;
 	if (!ret) {
 		ret = talih_pass2_camera_path(name, S_IFDIR, false, -1, 0, &path);
@@ -5684,13 +5705,19 @@ static int talih_pass2_finish_late_miui_mkdir(const char *name, u32 tag)
 			mode = READ_ONCE(inode->i_mode) & S_IALLUGO;
 			uid = i_uid_read(inode);
 			gid = i_gid_read(inode);
-			same = path.mnt == root->mnt && path.dentry->d_parent == root->dentry;
+			same = path.mnt == root->mnt && path.dentry->d_parent == root->dentry &&
+				kernfs_node_from_dentry(path.dentry) ==
+				talih_pass2_late_miui_memcg_child;
 			if (!same || mode != 0750 || uid != 1000 || gid != 1000)
 				ret = -EXDEV;
-			pr_info("TALIH_PASS2_DIAG: late MIUI game mode=%04o uid=%u gid=%u root=%d result=%d\n",
+			pr_info("TALIH_PASS2_DIAG: late MIUI game mode=%04o uid=%u gid=%u identity=%d result=%d\n",
 				mode, uid, gid, same, ret);
 			path_put(&path);
 		}
+	}
+	if (talih_pass2_late_miui_memcg_child) {
+		kernfs_put(talih_pass2_late_miui_memcg_child);
+		talih_pass2_late_miui_memcg_child = NULL;
 	}
 	path_put(root);
 	root->dentry = NULL;

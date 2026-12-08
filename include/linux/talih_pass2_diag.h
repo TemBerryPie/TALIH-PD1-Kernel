@@ -10,6 +10,7 @@ struct file;
 struct iattr;
 struct inode;
 struct iovec;
+struct kernfs_node;
 struct loop_info64;
 struct msghdr;
 struct path;
@@ -49,6 +50,8 @@ void talih_pass2_note_camera_oom_open(const char *name, int result);
 int talih_pass2_begin_late_miui_mkdir(const struct path *parent, const struct dentry *child,
 					umode_t mode);
 void talih_pass2_note_late_miui_mkdir(int result);
+void talih_pass2_note_late_miui_cgroup(const struct kernfs_node *parent,
+				     struct kernfs_node *child);
 int talih_pass2_check_camera_limit_file(const struct file *file);
 void talih_pass2_note_camera_limit(int result, bool attempted);
 struct cgroup_subsys_state;
@@ -403,6 +406,11 @@ static inline int talih_pass2_begin_late_miui_mkdir(const struct path *parent,
 }
 
 static inline void talih_pass2_note_late_miui_mkdir(int result)
+{
+}
+
+static inline void talih_pass2_note_late_miui_cgroup(const struct kernfs_node *parent,
+						   struct kernfs_node *child)
 {
 }
 
