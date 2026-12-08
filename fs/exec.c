@@ -1980,15 +1980,21 @@ static const struct talih_pass2_rc_command talih_pass2_camera_commands[] = {
 #define TALIH_PASS2_INIT_END_START 0x8300U
 #define TALIH_PASS2_INIT_END_CUST 1
 #define TALIH_PASS2_INIT_END_PROP 2
+#define TALIH_PASS2_INIT_END_LOCK 4
 #define TALIH_PASS2_RESERVE_NODE "/sys/kernel/reserve_pool/config"
 #define TALIH_PASS2_CUST_RC "/system_ext/etc/init/init.miui.cust.rc"
 #define TALIH_PASS2_MIUI_EXT_RC "/system_ext/etc/init/init.miui.ext.rc"
+#define TALIH_PASS2_SECUREBOOT_RC "/system_ext/etc/init/init.secureboot.rc"
+#define TALIH_PASS2_LOCKSTATE "ro.secureboot.lockstate"
+#define TALIH_PASS2_PROP_READ_ONLY 0x0b
 
 static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
 	{ 129, { "chmod", "0664", TALIH_PASS2_RESERVE_NODE } },
 	{ 5, { "mkdir", "/cust", "0775", "system", "system" } },
 	{ 7, { "setprop", "sys.ota.type", "recovery" } },
 	{ 11, { "setprop", "sys.ota.type", "update_engine" } },
+	{ 6, { "setprop", TALIH_PASS2_LOCKSTATE, "unlocked" } },
+	{ 10, { "setprop", TALIH_PASS2_LOCKSTATE, "unknown" } },
 };
 
 static const struct talih_pass2_rc_command talih_pass2_sdcard_system = {
@@ -2408,6 +2414,12 @@ static struct {
 } talih_pass2_meta;
 static unsigned int talih_pass2_tail_next, talih_pass2_camera_next, talih_pass2_init_end_next;
 static int talih_pass2_tail_setprop_result;
+static int talih_pass2_lockstate_reply;
+static struct callback_head talih_pass2_lockstate_work;
+static struct {
+	unsigned long name, value, status;
+	unsigned int index;
+} talih_pass2_lockstate_wire;
 static struct path talih_pass2_cust_path;
 static bool talih_pass2_cust_erofs;
 static bool talih_pass2_mount_used;
@@ -4413,8 +4425,12 @@ static const char *talih_pass2_init_end_source(unsigned int i)
 		return TALIH_PASS2_CAMERA_RC;
 	if (i == TALIH_PASS2_INIT_END_CUST)
 		return TALIH_PASS2_CUST_RC;
+	if (i >= TALIH_PASS2_INIT_END_LOCK)
+		return TALIH_PASS2_SECUREBOOT_RC;
 	return TALIH_PASS2_MIUI_EXT_RC;
 }
+
+static int talih_pass2_arm_lockstate(void);
 
 static int talih_pass2_prepare_init_end(unsigned long action, unsigned long cmd,
 				       unsigned long begin, unsigned long end,
@@ -4444,7 +4460,15 @@ static int talih_pass2_prepare_init_end(unsigned long action, unsigned long cmd,
 		ret = talih_pass2_verify_rc(TALIH_PASS2_MIUI_EXT_RC, 16968, 0x2d181da1);
 		if (ret)
 			return ret;
+	} else if (i == TALIH_PASS2_INIT_END_LOCK) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_SECUREBOOT_RC, 366, 0xffd92cac);
+		if (!ret)
+			ret = talih_pass2_arm_lockstate();
+		if (ret)
+			return ret;
 	}
+	if (i >= TALIH_PASS2_INIT_END_LOCK)
+		WRITE_ONCE(talih_pass2_lockstate_reply, -EINPROGRESS);
 	WRITE_ONCE(talih_pass2_tail_setprop_result, -EINPROGRESS);
 	return 0;
 }
@@ -4456,6 +4480,19 @@ static int talih_pass2_setprop_boundary(u32 line, u32 tag)
 	pr_info("TALIH_PASS2_DIAG: init SetProperty line=%u native=%d tag=%u\n",
 		line, result, tag);
 	return tag || result != 1 ? -EIO : 0;
+}
+
+static int talih_pass2_lockstate_boundary(unsigned int i, u32 tag)
+{
+	int reply = READ_ONCE(talih_pass2_lockstate_reply);
+	int native = READ_ONCE(talih_pass2_tail_setprop_result);
+	bool first = i == TALIH_PASS2_INIT_END_LOCK;
+
+	pr_info("TALIH_PASS2_DIAG: lockstate line=%u reply=%d native=%d tag=%u\n",
+		talih_pass2_init_end_commands[i].line, reply, native, tag);
+	if (tag || native != first || reply != (first ? 0 : TALIH_PASS2_PROP_READ_ONLY))
+		return -EPROTO;
+	return 0;
 }
 
 static void talih_pass2_finish_init_end(unsigned int i, u32 tag)
@@ -4477,6 +4514,8 @@ static void talih_pass2_finish_init_end(unsigned int i, u32 tag)
 			path_put(&path);
 		}
 		path_put(&talih_pass2_cust_path);
+	} else if (i >= TALIH_PASS2_INIT_END_LOCK) {
+		ret = talih_pass2_lockstate_boundary(i, tag);
 	} else {
 		ret = talih_pass2_setprop_boundary(entry->line, tag);
 	}
@@ -5623,11 +5662,14 @@ static int talih_pass2_action_queue_hit(struct uprobe_consumer *self,
 {
 	struct talih_pass2_probe *probe;
 	unsigned int step = talih_pass2_next_action;
+	bool init_done = talih_pass2_followup_phase == TALIH_PASS2_MANAGER_INIT &&
+			 talih_pass2_phase_last == 572 &&
+			 talih_pass2_init_end_next == ARRAY_SIZE(talih_pass2_init_end_commands);
 
 	if (current->mm != READ_ONCE(talih_pass2_second_mm) || task_pid_nr(current) != 1 ||
 	    regs->regs[1])
 		return 0;
-	if (step != ARRAY_SIZE(talih_pass2_builtins) &&
+	if (!init_done && step != ARRAY_SIZE(talih_pass2_builtins) &&
 	    (talih_pass2_followup_phase != TALIH_PASS2_INIT || talih_pass2_phase_last) &&
 	    (talih_pass2_followup_phase != TALIH_PASS2_MANAGER_INIT ||
 	     talih_pass2_phase_last != 572 || talih_pass2_tail_next))
@@ -6858,6 +6900,141 @@ static struct file *talih_pass2_getcon_image(const char *path, size_t bytes, u32
  out:
 	fput(file);
 	return ERR_PTR(ret);
+}
+
+#define TALIH_PASS2_INIT_SETPROP_GOT 0x35e038UL
+#define TALIH_PASS2_LIBBASE_SETPROP 0x18bc0UL
+#define TALIH_PASS2_LIBBASE_SYSPROP_GOT 0x307f0UL
+#define TALIH_PASS2_LIBC_SYSPROP 0x8f190UL
+#define TALIH_PASS2_LIBC_RECV_RET 0x8f52cUL
+#define TALIH_PASS2_LIBC_PROP_REPLY 0x8f610UL
+
+static void talih_pass2_capture_lockstate(struct callback_head *work)
+{
+	unsigned int i = talih_pass2_lockstate_wire.index;
+	const char *expected = talih_pass2_init_end_commands[i].args[2];
+	char name[sizeof(TALIH_PASS2_LOCKSTATE)], value[sizeof("unlocked")];
+	size_t len = strlen(expected) + 1;
+	u32 status;
+	int ret = -EPROTO;
+
+	if (READ_ONCE(talih_pass2_lockstate_reply) != -ENOMSG)
+		return;
+	if (len <= sizeof(value) && talih_pass2_followup_line == TALIH_PASS2_INIT_END_START + i &&
+	    talih_pass2_read_user(talih_pass2_lockstate_wire.name, name, sizeof(name)) &&
+	    !memcmp(name, TALIH_PASS2_LOCKSTATE, sizeof(name)) &&
+	    talih_pass2_read_user(talih_pass2_lockstate_wire.value, value, len) &&
+	    !memcmp(value, expected, len) &&
+	    talih_pass2_read_user(talih_pass2_lockstate_wire.status, &status, sizeof(status)))
+		ret = (s32)status;
+	WRITE_ONCE(talih_pass2_lockstate_reply, ret);
+}
+
+static int talih_pass2_lockstate_hit(struct uprobe_consumer *self, struct pt_regs *regs)
+{
+	struct talih_pass2_probe *probe = container_of(self, struct talih_pass2_probe, consumer);
+	unsigned int line = READ_ONCE(talih_pass2_followup_line);
+	unsigned long sp = user_stack_pointer(regs);
+
+	if (line < TALIH_PASS2_INIT_END_START + TALIH_PASS2_INIT_END_LOCK ||
+	    line >= TALIH_PASS2_INIT_END_START + ARRAY_SIZE(talih_pass2_init_end_commands) ||
+	    task_pid_nr(current) != 1 || current->mm != READ_ONCE(talih_pass2_second_mm) ||
+	    instruction_pointer(regs) != probe->pc || regs->regs[0] != 4 ||
+	    regs->regs[30] != probe->pc - probe->offset + TALIH_PASS2_LIBC_RECV_RET ||
+	    regs->regs[29] != sp + 0xe0)
+		return 0;
+	if (READ_ONCE(talih_pass2_lockstate_reply) != -EINPROGRESS) {
+		WRITE_ONCE(talih_pass2_lockstate_reply, -EALREADY);
+		return 0;
+	}
+	/* 已从原连接收到四字节；离开探针锁再读取栈和请求字符串。 */
+	talih_pass2_lockstate_wire.index = line - TALIH_PASS2_INIT_END_START;
+	talih_pass2_lockstate_wire.name = regs->regs[20];
+	talih_pass2_lockstate_wire.value = regs->regs[19];
+	talih_pass2_lockstate_wire.status = sp + 0xd0;
+	WRITE_ONCE(talih_pass2_lockstate_reply, -ENOMSG);
+	if (task_work_add(current, &talih_pass2_lockstate_work, true))
+		WRITE_ONCE(talih_pass2_lockstate_reply, -EIO);
+	return 0;
+}
+
+static struct talih_pass2_probe talih_pass2_lockstate_probe = {
+	.offset = TALIH_PASS2_LIBC_PROP_REPLY,
+	.insn = 0xb85f03b5U,
+	.consumer = {
+		.handler = talih_pass2_lockstate_hit,
+		.filter = talih_pass2_second_filter,
+	},
+};
+
+static struct file *talih_pass2_prop_rx_file(unsigned long addr, unsigned long offset,
+					    size_t bytes, u32 crc)
+{
+	struct mm_struct *mm = current->mm;
+	struct vm_area_struct *vma;
+	struct file *file = NULL;
+	void *code;
+	int ret = -ENOEXEC;
+
+	down_read(&mm->mmap_sem);
+	vma = find_vma(mm, addr);
+	if (vma && addr >= vma->vm_start && bytes <= vma->vm_end - addr && vma->vm_file &&
+	    (vma->vm_flags & (VM_EXEC | VM_WRITE)) == VM_EXEC &&
+	    __mnt_is_readonly(vma->vm_file->f_path.mnt) &&
+	    (vma->vm_pgoff << PAGE_SHIFT) + addr - vma->vm_start == offset) {
+		file = vma->vm_file;
+		get_file(file);
+	}
+	up_read(&mm->mmap_sem);
+	if (!file)
+		return ERR_PTR(ret);
+	code = kmalloc(bytes, GFP_KERNEL);
+	if (code) {
+		if (talih_pass2_read_user(addr, code, bytes) &&
+		    (crc32_le(~0U, code, bytes) ^ ~0U) == crc)
+			ret = 0;
+		kfree(code);
+	} else {
+		ret = -ENOMEM;
+	}
+	if (ret) {
+		fput(file);
+		return ERR_PTR(ret);
+	}
+	return file;
+}
+
+static int talih_pass2_arm_lockstate(void)
+{
+	unsigned long base, entry;
+	struct file *file;
+	int ret;
+
+	/* 从 PID 1 实际解析的 GOT 校验 RX 落点，不猜装载路径。 */
+	if (!talih_pass2_read_user(talih_pass2_init_bias + TALIH_PASS2_INIT_SETPROP_GOT,
+				   &base, sizeof(base)))
+		return -EFAULT;
+	base = untagged_addr(base);
+	file = talih_pass2_prop_rx_file(base, TALIH_PASS2_LIBBASE_SETPROP, 60, 0x2cd77b5c);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	fput(file);
+	if (!talih_pass2_read_user(base - TALIH_PASS2_LIBBASE_SETPROP +
+				   TALIH_PASS2_LIBBASE_SYSPROP_GOT, &entry, sizeof(entry)))
+		return -EFAULT;
+	entry = untagged_addr(entry);
+	file = talih_pass2_prop_rx_file(entry, TALIH_PASS2_LIBC_SYSPROP, 1372, 0x09c0ba33);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	init_task_work(&talih_pass2_lockstate_work, talih_pass2_capture_lockstate);
+	ret = talih_pass2_arm_action_probe(current->mm, file_inode(file),
+					  &talih_pass2_lockstate_probe);
+	if (!ret && talih_pass2_lockstate_probe.pc != entry - TALIH_PASS2_LIBC_SYSPROP +
+		    TALIH_PASS2_LIBC_PROP_REPLY)
+		ret = -ENOEXEC;
+	fput(file);
+	pr_info("TALIH_PASS2_DIAG: lockstate reply probe result=%d\n", ret);
+	return ret;
 }
 
 static int talih_pass2_arm_getcon(void)
