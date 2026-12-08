@@ -1997,6 +1997,14 @@ static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
 	{ 10, { "setprop", TALIH_PASS2_LOCKSTATE, "unknown" } },
 };
 
+#define TALIH_PASS2_PROPERTY_TRIGGERS 0x8600U
+#define TALIH_PASS2_EARLY_FS_BOOTPROF 0x8601U
+#define TALIH_PASS2_PROPERTY_TRIGGERS_FN 0x153220UL
+#define TALIH_PASS2_ENABLE_TRIGGER_QUEUED 0x1532b0UL
+#define TALIH_PASS2_ALL_PROPERTIES_QUEUED 0x1532fcUL
+#define TALIH_PASS2_PROPERTY_TRIGGERS_ENABLED 0x360a58UL
+#define TALIH_PASS2_ACTION_MANAGER 0x3607d8UL
+#define TALIH_PASS2_BOOTPROF_NODE "/proc/bootprof"
 #define TALIH_PASS2_LATE_START 0x8400U
 #define TALIH_PASS2_LATE_VENDOR 14
 #define TALIH_PASS2_LATE_ATRACE 16
@@ -2711,6 +2719,23 @@ static bool talih_pass2_reap_from_wait;
 static atomic_t talih_pass2_shutdown_requested = ATOMIC_INIT(0);
 static struct callback_head talih_pass2_branch_work, talih_pass2_queue_work;
 static unsigned long talih_pass2_queue_manager, talih_pass2_queue_first;
+static unsigned int talih_pass2_queue_step;
+static unsigned int talih_pass2_post_late_next;
+static int talih_pass2_property_queue_reply;
+static unsigned long talih_pass2_property_queue_sp, talih_pass2_property_queue_sret;
+static bool talih_pass2_early_fs_bootprof_eacces;
+static struct {
+	struct path path;
+	int open_result;
+	int lsm_result;
+	unsigned int aux_seen;
+	bool started;
+	bool parent_seen;
+	bool leaf_seen;
+	bool lsm_seen;
+	bool veto;
+	bool invalid;
+} talih_pass2_early_fs_bootprof;
 static bool talih_pass2_branch_seen, talih_pass2_branch_safe;
 #define TALIH_PASS2_PRNG_PATH "/system/bin/prng_seeder"
 static bool talih_pass2_prng_enabled;
@@ -6176,6 +6201,229 @@ static void talih_pass2_finish_late(unsigned int i, u32 tag)
 		pr_info("TALIH_PASS2_DIAG: late-init batch done=%u\n", talih_pass2_late_next);
 }
 
+static bool talih_pass2_early_fs_bootprof_scope(void)
+{
+	return task_pid_nr(current) == 1 && current->mm == READ_ONCE(talih_pass2_second_mm) &&
+		READ_ONCE(talih_pass2_followup_line) == TALIH_PASS2_EARLY_FS_BOOTPROF &&
+		READ_ONCE(talih_pass2_action_active);
+}
+
+int talih_pass2_begin_bootprof_open(const char *name, int flags)
+{
+	const int expected = O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC | O_LARGEFILE;
+	bool after = talih_pass2_early_fs_bootprof.started;
+
+	if (!talih_pass2_early_fs_bootprof_scope())
+		return 0;
+	if (!strcmp(name, TALIH_PASS2_BOOTPROF_NODE)) {
+		if (after || flags != expected || talih_pass2_early_fs_bootprof.invalid) {
+			talih_pass2_early_fs_bootprof.invalid = true;
+			pr_info("TALIH_PASS2_DIAG: early-fs bootprof unexpected open flags=%#x after=%d\n",
+				flags, after);
+			return after ? -EALREADY : -EXDEV;
+		}
+		talih_pass2_early_fs_bootprof.started = true;
+		return 0;
+	}
+	if (!(flags & (O_ACCMODE | O_CREAT | O_TRUNC | __O_TMPFILE)))
+		return 0;
+	/* 与 WriteFile 的已证附带打开一致，不进入 VFS 或改 proc attr。 */
+	if (flags == (O_RDWR | O_LARGEFILE) &&
+	    !strcmp(name, "/proc/thread-self/attr/fscreate") &&
+	    !(talih_pass2_early_fs_bootprof.aux_seen & BIT(after)) &&
+	    (!after || talih_pass2_early_fs_bootprof.open_result != -EINPROGRESS)) {
+		talih_pass2_early_fs_bootprof.aux_seen |= BIT(after);
+		pr_info("TALIH_PASS2_DIAG: early-fs bootprof fscreate denied after=%d\n", after);
+	} else {
+		talih_pass2_early_fs_bootprof.invalid = true;
+		pr_info("TALIH_PASS2_DIAG: early-fs bootprof unrelated open path=%s flags=%#x\n",
+			name, flags);
+	}
+	return -EXDEV;
+}
+
+int talih_pass2_check_bootprof_parent(const char *name, const struct path *parent)
+{
+	const struct path *path = &talih_pass2_early_fs_bootprof.path;
+	const struct inode_operations *ops;
+
+	if (!talih_pass2_early_fs_bootprof_scope() || strcmp(name, TALIH_PASS2_BOOTPROF_NODE))
+		return 0;
+	ops = d_inode(parent->dentry)->i_op;
+	if (!talih_pass2_early_fs_bootprof.started || parent->mnt != path->mnt ||
+	    parent->dentry != path->dentry->d_parent || ops->create || ops->atomic_open) {
+		talih_pass2_early_fs_bootprof.invalid = true;
+		return -EXDEV;
+	}
+	talih_pass2_early_fs_bootprof.parent_seen = true;
+	return 0;
+}
+
+int talih_pass2_check_bootprof_leaf(const char *name, const struct dentry *leaf)
+{
+	if (!talih_pass2_early_fs_bootprof_scope() || strcmp(name, TALIH_PASS2_BOOTPROF_NODE))
+		return 0;
+	if (!talih_pass2_early_fs_bootprof.parent_seen ||
+	    leaf != talih_pass2_early_fs_bootprof.path.dentry || !d_is_reg(leaf)) {
+		talih_pass2_early_fs_bootprof.invalid = true;
+		return -EXDEV;
+	}
+	talih_pass2_early_fs_bootprof.leaf_seen = true;
+	return 0;
+}
+
+int talih_pass2_guard_bootprof_open(const struct file *file, int result)
+{
+	if (!talih_pass2_early_fs_bootprof_scope() || !(file->f_mode & FMODE_WRITE))
+		return result;
+	if (!talih_pass2_early_fs_bootprof.leaf_seen ||
+	    !path_equal(&file->f_path, &talih_pass2_early_fs_bootprof.path) ||
+	    talih_pass2_early_fs_bootprof.lsm_seen) {
+		talih_pass2_early_fs_bootprof.invalid = true;
+		return result ?: -EXDEV;
+	}
+	talih_pass2_early_fs_bootprof.lsm_seen = true;
+	talih_pass2_early_fs_bootprof.lsm_result = result;
+	if (result)
+		return result;
+	/* 放行不是本门的验收结果，不调用 fops 或打开可写 FD。 */
+	talih_pass2_early_fs_bootprof.veto = true;
+	return -EPERM;
+}
+
+void talih_pass2_note_bootprof_open(const char *name, int result)
+{
+	if (talih_pass2_early_fs_bootprof_scope() && talih_pass2_early_fs_bootprof.started &&
+	    !strcmp(name, TALIH_PASS2_BOOTPROF_NODE))
+		talih_pass2_early_fs_bootprof.open_result = result;
+}
+
+static int talih_pass2_prepare_early_fs_bootprof(void)
+{
+	struct path *path = &talih_pass2_early_fs_bootprof.path;
+	int ret;
+
+	ret = talih_pass2_verify_rc(TALIH_PASS2_MAIN_RC, 76289, 0x9c8091a1);
+	if (ret)
+		return ret;
+	memset(&talih_pass2_early_fs_bootprof, 0, sizeof(talih_pass2_early_fs_bootprof));
+	ret = kern_path(TALIH_PASS2_BOOTPROF_NODE, 0, path);
+	if (ret)
+		return ret;
+	if (!d_is_reg(path->dentry) || path->dentry->d_sb->s_magic != PROC_SUPER_MAGIC ||
+	    path->dentry->d_parent != path->mnt->mnt_root ||
+	    path->mnt->mnt_root != path->dentry->d_sb->s_root) {
+		path_put(path);
+		return -EXDEV;
+	}
+	talih_pass2_early_fs_bootprof.open_result = -EINPROGRESS;
+	talih_pass2_early_fs_bootprof.lsm_result = -EINPROGRESS;
+	talih_pass2_early_fs_bootprof_eacces = false;
+	return 0;
+}
+
+static int talih_pass2_finish_early_fs_bootprof(u32 tag)
+{
+	struct path path, *pin = &talih_pass2_early_fs_bootprof.path;
+	int open = talih_pass2_early_fs_bootprof.open_result;
+	int lsm = talih_pass2_early_fs_bootprof.lsm_result;
+	bool seen = talih_pass2_early_fs_bootprof.lsm_seen;
+	bool leaf = talih_pass2_early_fs_bootprof.leaf_seen;
+	bool veto = talih_pass2_early_fs_bootprof.veto;
+	int ret = -EIO;
+
+	if (!talih_pass2_early_fs_bootprof.invalid && leaf &&
+	    !veto && open == -EACCES && (!seen || lsm == -EACCES) &&
+	    tag == 1 && talih_pass2_early_fs_bootprof_eacces) {
+		ret = kern_path(TALIH_PASS2_BOOTPROF_NODE, 0, &path);
+		if (!ret) {
+			if (!path_equal(&path, pin))
+				ret = -EXDEV;
+			path_put(&path);
+		}
+	}
+	pr_info("TALIH_PASS2_DIAG: early-fs L681 open=%d leaf=%d lsm_seen=%d raw=%d veto=%d invalid=%d tag=%u boundary=%d\n",
+		open, leaf, seen, lsm, veto, talih_pass2_early_fs_bootprof.invalid, tag, ret);
+	path_put(pin);
+	pin->dentry = NULL;
+	return ret;
+}
+
+static bool talih_pass2_read_property_enabled(u8 *enabled)
+{
+	return talih_pass2_read_user(talih_pass2_init_bias + TALIH_PASS2_PROPERTY_TRIGGERS_ENABLED,
+				    enabled, sizeof(*enabled));
+}
+
+static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd,
+					const unsigned long *command, unsigned long begin,
+					unsigned long end, bool subcontext, u32 line, u16 *id)
+{
+	static const struct talih_pass2_rc_command bootprof = {
+		681, { "write", TALIH_PASS2_BOOTPROF_NODE, "INIT:early-fs" },
+	};
+	static const struct talih_pass2_rc_command vold = { 684, { "start", "vold" } };
+	unsigned long bias = talih_pass2_init_bias;
+	unsigned long first, functor[2], invoke;
+	u8 enabled = 0xff;
+
+	if (subcontext)
+		return -ECANCELED;
+	if (talih_pass2_post_late_next >= 2) {
+		if (talih_pass2_match_rc(&vold, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
+			pr_info("TALIH_PASS2_DIAG: early-fs L684 start vold remains blocked\n");
+		return -ECANCELED;
+	}
+	if (talih_pass2_queue_step != talih_pass2_next_action ||
+	    untagged_addr(talih_pass2_queue_first) != action ||
+	    untagged_addr(talih_pass2_queue_manager) != bias + TALIH_PASS2_ACTION_MANAGER ||
+	    !talih_pass2_read_user(action + 0x30, &first, sizeof(first)) ||
+	    untagged_addr(first) != cmd)
+		return -ECANCELED;
+	if (!talih_pass2_read_property_enabled(&enabled) || enabled)
+		return -EXDEV;
+	if (talih_pass2_post_late_next) {
+		if (!talih_pass2_match_rc(&bootprof, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
+			return -ECANCELED;
+		*id = TALIH_PASS2_EARLY_FS_BOOTPROF;
+		return talih_pass2_prepare_early_fs_bootprof();
+	}
+	if (line || end - begin != 24 ||
+	    !talih_pass2_match_string(action + 0x58, "<Builtin Action>") ||
+	    !talih_pass2_match_string(begin, "queue_property_triggers") ||
+	    !talih_pass2_read_user(command[0], functor, sizeof(functor)) ||
+	    functor[0] != bias + TALIH_PASS2_CGROUP_VTABLE ||
+	    functor[1] != bias + TALIH_PASS2_PROPERTY_TRIGGERS_FN ||
+	    !talih_pass2_read_user(functor[0] + 0x30, &invoke, sizeof(invoke)) ||
+	    invoke != bias + TALIH_PASS2_CGROUP_THUNK)
+		return -ECANCELED;
+	talih_pass2_property_queue_reply = 0;
+	*id = TALIH_PASS2_PROPERTY_TRIGGERS;
+	pr_info("TALIH_PASS2_DIAG: queue_property_triggers identity admitted enabled=%u\n",
+		enabled);
+	return 0;
+}
+
+static void talih_pass2_finish_post_late(unsigned int line, u32 tag)
+{
+	int ret = -EIO;
+
+	if (line == TALIH_PASS2_PROPERTY_TRIGGERS && !talih_pass2_post_late_next) {
+		u8 enabled = 0xff;
+		int queued = READ_ONCE(talih_pass2_property_queue_reply);
+
+		if (talih_pass2_read_property_enabled(&enabled) && !enabled && queued == 2 && !tag)
+			ret = 0;
+		pr_info("TALIH_PASS2_DIAG: queue_property_triggers returned=%d enabled=%u tag=%u boundary=%d\n",
+			queued, enabled, tag, ret);
+	} else if (line == TALIH_PASS2_EARLY_FS_BOOTPROF && talih_pass2_post_late_next == 1) {
+		ret = talih_pass2_finish_early_fs_bootprof(tag);
+	}
+	if (ret)
+		talih_pass2_stop_service(ret);
+	talih_pass2_post_late_next++;
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -6317,8 +6565,11 @@ static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 		else if (talih_pass2_init_end_next < ARRAY_SIZE(talih_pass2_init_end_commands))
 			ret = talih_pass2_prepare_init_end(action, cmd, begin, end,
 							  subcontext, &id);
-		else
+		else if (talih_pass2_late_next < ARRAY_SIZE(talih_pass2_late_commands))
 			ret = talih_pass2_prepare_late(action, cmd, begin, end, subcontext, &id);
+		else
+			ret = talih_pass2_prepare_post_late(action, cmd, command, begin, end,
+							      subcontext, line, &id);
 	} else if (!subcontext && phase == TALIH_PASS2_MANAGER_INIT && line >= 567 &&
 		   line <= 572 && talih_pass2_phase_last == (line == 567 ? 564 : line - 1) &&
 		   talih_pass2_match_rc(&talih_pass2_vm_commands[line - 567], action, cmd,
@@ -6755,6 +7006,11 @@ static void talih_pass2_followup_return(u32 tag)
 	int bssl = talih_pass2_bssl_index(line);
 	bool accepted_error = false;
 
+	if (line == TALIH_PASS2_PROPERTY_TRIGGERS || line == TALIH_PASS2_EARLY_FS_BOOTPROF) {
+		talih_pass2_finish_post_late(line, tag);
+		talih_pass2_followup_line = 0;
+		return;
+	}
 	if (line >= TALIH_PASS2_LATE_START) {
 		talih_pass2_finish_late(line - TALIH_PASS2_LATE_START, tag);
 		talih_pass2_followup_line = 0;
@@ -7082,6 +7338,11 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
 			talih_pass2_note_native_error("start", line, 0, NULL);
+		} else if (line == TALIH_PASS2_EARLY_FS_BOOTPROF) {
+			talih_pass2_early_fs_bootprof_eacces =
+				talih_pass2_match_late_bootprof_error(681);
+		} else if (line == TALIH_PASS2_PROPERTY_TRIGGERS) {
+			talih_pass2_note_native_error("queue_property_triggers", 0, 0, NULL);
 		} else if (line >= TALIH_PASS2_LATE_START) {
 			unsigned int i = line - TALIH_PASS2_LATE_START;
 			const struct talih_pass2_rc_command *entry;
@@ -7398,6 +7659,7 @@ static int talih_pass2_action_queue_hit(struct uprobe_consumer *self,
 		return 0;
 	talih_pass2_queue_manager = regs->regs[19];
 	talih_pass2_queue_first = regs->regs[20];
+	talih_pass2_queue_step = step;
 	if (task_work_add(current, &talih_pass2_queue_work, true))
 		pr_warn_once("TALIH_PASS2_DIAG: action queue snapshot unavailable\n");
 	return 0;
@@ -7550,6 +7812,35 @@ static int talih_pass2_property_add_hit(struct uprobe_consumer *self,
 	return 0;
 }
 
+static int talih_pass2_property_queue_hit(struct uprobe_consumer *self, struct pt_regs *regs)
+{
+	struct talih_pass2_probe *probe = container_of(self, struct talih_pass2_probe, consumer);
+	bool all = probe->offset == TALIH_PASS2_ALL_PROPERTIES_QUEUED;
+	unsigned long sp = user_stack_pointer(regs);
+	int reply = READ_ONCE(talih_pass2_property_queue_reply);
+
+	if (READ_ONCE(talih_pass2_followup_line) != TALIH_PASS2_PROPERTY_TRIGGERS ||
+	    task_pid_nr(current) != 1 || current->mm != READ_ONCE(talih_pass2_second_mm) ||
+	    !READ_ONCE(talih_pass2_action_active) || reply < 0)
+		return 0;
+	/* 第二点在原生返回后的 MOVI 之后、Result 存储之前。 */
+	if (instruction_pointer(regs) != probe->pc ||
+	    regs->regs[30] != probe->pc - (all ? 4 : 0) ||
+	    untagged_addr(regs->regs[20]) != untagged_addr(talih_pass2_queue_manager) ||
+	    reply != (all ? 1 : 0) ||
+	    (all && (sp != talih_pass2_property_queue_sp ||
+		     regs->regs[19] != talih_pass2_property_queue_sret))) {
+		WRITE_ONCE(talih_pass2_property_queue_reply, -EPROTO);
+		return 0;
+	}
+	if (!all) {
+		talih_pass2_property_queue_sp = sp;
+		talih_pass2_property_queue_sret = regs->regs[19];
+	}
+	WRITE_ONCE(talih_pass2_property_queue_reply, reply + 1);
+	return 0;
+}
+
 static int talih_pass2_tail_setprop_hit(struct uprobe_consumer *self, struct pt_regs *regs)
 {
 	struct talih_pass2_probe *probe = container_of(self, struct talih_pass2_probe, consumer);
@@ -7599,6 +7890,20 @@ static struct talih_pass2_probe talih_pass2_action_probes[] = {
 		.insn = 0xf9401ff4U,
 		.consumer = {
 			.handler = talih_pass2_action_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_ENABLE_TRIGGER_QUEUED,
+		.insn = 0x394003e8U,
+		.consumer = {
+			.handler = talih_pass2_property_queue_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_ALL_PROPERTIES_QUEUED,
+		.insn = 0xf900127fU,
+		.consumer = {
+			.handler = talih_pass2_property_queue_hit,
 			.filter = talih_pass2_second_filter,
 		},
 	}, {

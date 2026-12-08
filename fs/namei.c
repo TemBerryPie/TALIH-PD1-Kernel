@@ -3382,6 +3382,9 @@ static int lookup_open(struct nameidata *nd, struct path *path,
 		error = talih_pass2_check_absent_leaf(nd->name->name, &nd->path, dentry);
 		if (error)
 			goto out_dput;
+		error = talih_pass2_check_bootprof_leaf(nd->name->name, dentry);
+		if (error)
+			goto out_dput;
 		/* Cached positive dentry: will open in f_op->open */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 		if (unlikely(dentry->d_inode->i_state & INODE_STATE_SUS_PATH) && likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC)) {
@@ -3467,6 +3470,9 @@ no_open:
 	}
 
 	error = talih_pass2_check_absent_leaf(nd->name->name, &nd->path, dentry);
+	if (error)
+		goto out_dput;
+	error = talih_pass2_check_bootprof_leaf(nd->name->name, dentry);
 	if (error)
 		goto out_dput;
 
@@ -3559,6 +3565,9 @@ static int do_last(struct nameidata *nd,
 		if (error)
 			return error;
 		error = talih_pass2_check_aee_parent(nd->name->name, &nd->path);
+		if (error)
+			return error;
+		error = talih_pass2_check_bootprof_parent(nd->name->name, &nd->path);
 		if (error)
 			return error;
 		audit_inode(nd->name, dir, LOOKUP_PARENT);
@@ -3873,6 +3882,9 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	error = talih_pass2_begin_camera_oom_open(pathname->name, op->open_flag);
 	if (error)
 		return ERR_PTR(error);
+	error = talih_pass2_begin_bootprof_open(pathname->name, op->open_flag);
+	if (error)
+		return ERR_PTR(error);
 	set_nameidata(&nd, dfd, pathname);
 	filp = path_openat(&nd, op, flags | LOOKUP_RCU);
 	if (unlikely(filp == ERR_PTR(-ECHILD)))
@@ -3902,6 +3914,7 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	talih_pass2_note_aee_open(pathname->name, PTR_ERR_OR_ZERO(filp));
 	talih_pass2_note_absent_result(pathname->name, PTR_ERR_OR_ZERO(filp));
 	talih_pass2_note_camera_oom_open(pathname->name, PTR_ERR_OR_ZERO(filp));
+	talih_pass2_note_bootprof_open(pathname->name, PTR_ERR_OR_ZERO(filp));
 	return filp;
 }
 

@@ -47,6 +47,11 @@ int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *p
 int talih_pass2_guard_camera_limit_open(const struct file *file, int result);
 int talih_pass2_begin_camera_oom_open(const char *name, int flags);
 void talih_pass2_note_camera_oom_open(const char *name, int result);
+int talih_pass2_begin_bootprof_open(const char *name, int flags);
+int talih_pass2_check_bootprof_parent(const char *name, const struct path *parent);
+int talih_pass2_check_bootprof_leaf(const char *name, const struct dentry *leaf);
+int talih_pass2_guard_bootprof_open(const struct file *file, int result);
+void talih_pass2_note_bootprof_open(const char *name, int result);
 int talih_pass2_begin_late_miui_mkdir(const struct path *parent, const struct dentry *child,
 					umode_t mode);
 void talih_pass2_note_late_miui_mkdir(int result);
@@ -399,6 +404,30 @@ static inline int talih_pass2_begin_camera_oom_open(const char *name, int flags)
 }
 
 static inline void talih_pass2_note_camera_oom_open(const char *name, int result)
+{
+}
+
+static inline int talih_pass2_begin_bootprof_open(const char *name, int flags)
+{
+	return 0;
+}
+
+static inline int talih_pass2_check_bootprof_parent(const char *name, const struct path *parent)
+{
+	return 0;
+}
+
+static inline int talih_pass2_check_bootprof_leaf(const char *name, const struct dentry *leaf)
+{
+	return 0;
+}
+
+static inline int talih_pass2_guard_bootprof_open(const struct file *file, int result)
+{
+	return result;
+}
+
+static inline void talih_pass2_note_bootprof_open(const char *name, int result)
 {
 }
 
