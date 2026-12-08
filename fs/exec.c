@@ -1820,6 +1820,9 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 	{ 2, { "chmod", "0660", "/dev/items" } },
 	{ 3, { "chown", "system", "system", "/dev/items" } },
 	{ 4, { "chmod", "0444", "/proc/cmdline" } },
+	{ 2, { "exec_start", "boringssl_self_test32" } },
+	{ 4, { "exec_start", "boringssl_self_test64" } },
+	{ 98, { "mkdir", "/dev/socket/audioserver", "0775", "audioserver", "audioserver" } },
 };
 
 #define TALIH_PASS2_TAIL_PROJECT_FIRST 17
@@ -1827,6 +1830,10 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 #define TALIH_PASS2_TAIL_VENDOR_AEE (TALIH_PASS2_TAIL_SYSTEM_AEE + 1)
 #define TALIH_PASS2_TAIL_ITEMS_FIRST (TALIH_PASS2_TAIL_VENDOR_AEE + 1)
 #define TALIH_PASS2_ITEMS_RC "/vendor/etc/init/hw/init.items.rc"
+#define TALIH_PASS2_TAIL_SYSTEM_BSSL (TALIH_PASS2_TAIL_ITEMS_FIRST + 3)
+#define TALIH_PASS2_TAIL_AUDIO (TALIH_PASS2_TAIL_SYSTEM_BSSL + 2)
+#define TALIH_PASS2_SYSTEM_BSSL_RC "/system/etc/init/hw/init.boringssl.zygote64_32.rc"
+#define TALIH_PASS2_AUDIO_RC "/system/etc/init/audioserver.rc"
 #define TALIH_PASS2_PROJECT_RC "/vendor/etc/init/hw/init.project.rc"
 #define TALIH_PASS2_LK_ENV "/proc/lk_env"
 #define TALIH_PASS2_SDCARD_PATH "/mnt/sdcard"
@@ -2081,21 +2088,40 @@ static struct task_struct *talih_pass2_prng_task;
 static struct path talih_pass2_prng_rng;
 static struct path talih_pass2_bssl_root;
 static unsigned int talih_pass2_bssl_pending;
+#define TALIH_PASS2_BSSL_SYSTEM_FIRST 2
+static const struct talih_pass2_bssl_image {
+	const char *path, *interpreter, *domain;
+	u32 size, crc;
+	u16 line;
+} talih_pass2_bssl_images[] = {
+	{ "/vendor/bin/boringssl_self_test32", "/system/bin/linker",
+	  "u:r:vendor_boringssl_self_test:s0", 3328, 0xc574ccbd, TALIH_PASS2_BSSL32 },
+	{ "/vendor/bin/boringssl_self_test64", "/system/bin/linker64",
+	  "u:r:vendor_boringssl_self_test:s0", 11312, 0x367522ec, TALIH_PASS2_BSSL64 },
+	{ "/system/bin/boringssl_self_test32", "/system/bin/linker",
+	  "u:r:boringssl_self_test:s0", 2780, 0x2a60a733,
+	  TALIH_PASS2_TAIL_START + TALIH_PASS2_TAIL_SYSTEM_BSSL },
+	{ "/system/bin/boringssl_self_test64", "/system/bin/linker64",
+	  "u:r:boringssl_self_test:s0", 51144, 0x89369f92,
+	  TALIH_PASS2_TAIL_START + TALIH_PASS2_TAIL_SYSTEM_BSSL + 1 },
+};
+
 static struct talih_pass2_bssl_state {
 	struct task_struct *task;
 	bool enabled, committed, reaped;
 	int status;
-} talih_pass2_bssl_state[2];
+} talih_pass2_bssl_state[ARRAY_SIZE(talih_pass2_bssl_images)];
 
-static const struct talih_pass2_bssl_image {
-	const char *path, *interpreter, *domain;
-	u32 size, crc;
-} talih_pass2_bssl_images[] = {
-	{ "/vendor/bin/boringssl_self_test32", "/system/bin/linker",
-	  "u:r:vendor_boringssl_self_test:s0", 3328, 0xc574ccbd },
-	{ "/vendor/bin/boringssl_self_test64", "/system/bin/linker64",
-	  "u:r:vendor_boringssl_self_test:s0", 11312, 0x367522ec },
-};
+static int talih_pass2_bssl_index(unsigned int line)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(talih_pass2_bssl_images); i++)
+		if (talih_pass2_bssl_images[i].line == line)
+			return i;
+	return -1;
+}
+
 enum talih_pass2_core_service {
 	TALIH_PASS2_LOGD,
 	TALIH_PASS2_LMKD,
@@ -2723,10 +2749,10 @@ static int talih_pass2_prepare_bssl(unsigned int i)
 	struct path *root = &talih_pass2_bssl_root;
 	int ret;
 
-	if (!talih_pass2_bssl_images[i].size || !talih_pass2_bssl_images[i].interpreter ||
-	    !talih_pass2_bssl_images[i].domain)
+	if (i >= ARRAY_SIZE(talih_pass2_bssl_images) || !talih_pass2_bssl_images[i].size ||
+	    !talih_pass2_bssl_images[i].interpreter || !talih_pass2_bssl_images[i].domain)
 		return -EOPNOTSUPP;
-	if (!root->dentry) {
+	if (i < TALIH_PASS2_BSSL_SYSTEM_FIRST && !root->dentry) {
 		struct path dev;
 
 		ret = kern_path("/dev", LOOKUP_DIRECTORY, &dev);
@@ -2742,7 +2768,7 @@ static int talih_pass2_prepare_bssl(unsigned int i)
 		if (ret)
 			return ret;
 	}
-	/* 只向匹配的原厂自测子进程发布已固定的临时目录。 */
+	/* 发布单独的子进程入口；只为已验的 vendor 路径保留标记目录。 */
 	smp_store_release(&talih_pass2_bssl_state[i].enabled, true);
 	return 0;
 }
@@ -3562,6 +3588,10 @@ static const char *talih_pass2_tail_source(unsigned int i)
 		return TALIH_PASS2_SYSTEM_AEE_RC;
 	if (i == TALIH_PASS2_TAIL_VENDOR_AEE)
 		return TALIH_PASS2_VENDOR_AEE_RC;
+	if (i == TALIH_PASS2_TAIL_AUDIO)
+		return TALIH_PASS2_AUDIO_RC;
+	if (i >= TALIH_PASS2_TAIL_SYSTEM_BSSL)
+		return TALIH_PASS2_SYSTEM_BSSL_RC;
 	if (i >= TALIH_PASS2_TAIL_ITEMS_FIRST)
 		return TALIH_PASS2_ITEMS_RC;
 	if (i >= TALIH_PASS2_TAIL_PROJECT_FIRST)
@@ -3907,6 +3937,27 @@ static int talih_pass2_finish_vendor_aee(u32 tag)
 	return ret;
 }
 
+static int talih_pass2_audio_dir(bool created)
+{
+	const char *name = "/dev/socket/audioserver";
+	struct path path;
+	struct inode *inode;
+	int ret = talih_pass2_check_init_child(name, "/dev/socket", TMPFS_MAGIC,
+					     created ? S_IFDIR : 0);
+
+	if (ret || !created)
+		return ret;
+	ret = kern_path(name, LOOKUP_DIRECTORY, &path);
+	if (ret)
+		return ret;
+	inode = d_inode(path.dentry);
+	if (i_uid_read(inode) != 1041 || i_gid_read(inode) != 1041 ||
+	    (READ_ONCE(inode->i_mode) & S_IALLUGO) != 0775)
+		ret = -EXDEV;
+	path_put(&path);
+	return ret;
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -3919,7 +3970,8 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 	int ret;
 
 	if (i >= ARRAY_SIZE(talih_pass2_tail_commands) ||
-	    subcontext != (i && i != TALIH_PASS2_TAIL_SYSTEM_AEE) ||
+	    subcontext != (i && i != TALIH_PASS2_TAIL_SYSTEM_AEE &&
+			   i < TALIH_PASS2_TAIL_SYSTEM_BSSL) ||
 	    !talih_pass2_match_rc(&talih_pass2_tail_commands[i], action, cmd, begin, end,
 				 talih_pass2_tail_source(i)))
 		return -ECANCELED;
@@ -3929,6 +3981,15 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 	if (i == TALIH_PASS2_TAIL_VENDOR_AEE) {
 		ret = talih_pass2_verify_rc(TALIH_PASS2_VENDOR_AEE_RC, 47, 0xa0125db8);
 		return ret ? ret : talih_pass2_prepare_vendor_aee(action);
+	}
+	if (i == TALIH_PASS2_TAIL_AUDIO) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_AUDIO_RC, 3719, 0xe43e3aa4);
+		return ret ? ret : talih_pass2_audio_dir(false);
+	}
+	if (i >= TALIH_PASS2_TAIL_SYSTEM_BSSL) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_SYSTEM_BSSL_RC, 392, 0xaf44d910);
+		return ret ? ret : talih_pass2_prepare_bssl(TALIH_PASS2_BSSL_SYSTEM_FIRST +
+							  i - TALIH_PASS2_TAIL_SYSTEM_BSSL);
 	}
 	if (i >= TALIH_PASS2_TAIL_ITEMS_FIRST) {
 		if (line == 2) {
@@ -4065,12 +4126,12 @@ static void talih_pass2_check_action(struct callback_head *work)
 	const char *reason;
 
 	if (talih_pass2_bssl_pending) {
-		unsigned int id = talih_pass2_bssl_pending;
-		int ret = talih_pass2_finish_bssl(id - TALIH_PASS2_BSSL32);
+		unsigned int i = talih_pass2_bssl_pending - 1;
+		int ret = talih_pass2_finish_bssl(i);
 
 		/* 原生事件循环须先回收 exec 服务，才能执行下一条命令。 */
-		pr_info("TALIH_PASS2_DIAG: boringssl self-test %u boundary=%d after exec service\n",
-			id, ret);
+		pr_info("TALIH_PASS2_DIAG: boringssl self-test %s boundary=%d after exec service\n",
+			talih_pass2_bssl_images[i].path, ret);
 		if (ret)
 			talih_pass2_stop_service(ret);
 		talih_pass2_bssl_pending = 0;
@@ -4446,6 +4507,7 @@ static void talih_pass2_followup_return(u32 tag)
 {
 	const struct talih_pass2_ram_mount *entry = talih_pass2_followup_mount;
 	unsigned int line = talih_pass2_followup_line;
+	int bssl = talih_pass2_bssl_index(line);
 	bool accepted_error = false;
 
 	pr_info("TALIH_PASS2_DIAG: binder prefix line %u result=%u\n", line, tag);
@@ -4497,10 +4559,10 @@ static void talih_pass2_followup_return(u32 tag)
 	}
 	if (line == 288)
 		path_put(&talih_pass2_restorecon_root);
-	if (line == TALIH_PASS2_BSSL32 || line == TALIH_PASS2_BSSL64) {
+	if (bssl >= 0) {
 		if (tag || talih_pass2_bssl_pending)
 			talih_pass2_stop_service(-EIO);
-		talih_pass2_bssl_pending = line;
+		talih_pass2_bssl_pending = bssl + 1;
 	}
 	if (line == TALIH_PASS2_PRNG && !tag &&
 	    !wait_for_completion_timeout(&talih_pass2_prng_exec, 3 * HZ))
@@ -4514,7 +4576,8 @@ static void talih_pass2_followup_return(u32 tag)
 		rc_line = talih_pass2_tail_commands[i].line;
 		pr_info("TALIH_PASS2_DIAG: init tail returned file=%s line=%u result=%u\n",
 			kbasename(talih_pass2_tail_source(i)), rc_line, tag);
-		if (rc_line == 47 || rc_line == 48 || i >= TALIH_PASS2_TAIL_ITEMS_FIRST) {
+		if (rc_line == 47 || rc_line == 48 ||
+		    (i >= TALIH_PASS2_TAIL_ITEMS_FIRST && i < TALIH_PASS2_TAIL_SYSTEM_BSSL)) {
 			int ret = talih_pass2_finish_meta(rc_line, tag);
 
 			if (ret)
@@ -4553,6 +4616,13 @@ static void talih_pass2_followup_return(u32 tag)
 			if (ret)
 				talih_pass2_stop_service(ret);
 			accepted_error = true;
+		}
+		if (!tag && i == TALIH_PASS2_TAIL_AUDIO) {
+			int ret = talih_pass2_audio_dir(true);
+
+			pr_info("TALIH_PASS2_DIAG: audioserver directory boundary=%d\n", ret);
+			if (ret)
+				talih_pass2_stop_service(ret);
 		}
 		if (!tag && rc_line == 36) {
 			int ret = talih_pass2_verify_stune_io();
@@ -4668,6 +4738,17 @@ static bool talih_pass2_note_native_error(const char *scope, unsigned int line,
 	return prefix && error.code == code && !strncmp(message, prefix, strlen(prefix));
 }
 
+static bool talih_pass2_match_aee_error(u32 line)
+{
+	/* 比对同一次原生 open 已发布的 errno，而不是 wrapper 构造初值。 */
+	int result = smp_load_acquire(&talih_pass2_vendor_aee.open_result);
+	const char *message = "Unable to write to file '" TALIH_PASS2_AEE_NODE "': open() failed";
+
+	if (result != -EACCES && result != -EPERM)
+		message = NULL;
+	return talih_pass2_note_native_error("init tail", line, -result, message);
+}
+
 static void talih_pass2_capture_followup_result(struct callback_head *work)
 {
 	unsigned int line = talih_pass2_followup_line;
@@ -4695,10 +4776,8 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 								      "mkdir() failed on "
 								      TALIH_PASS2_USBOTG_PATH);
 			else if (i == TALIH_PASS2_TAIL_VENDOR_AEE)
-				talih_pass2_vendor_aee.native_error = talih_pass2_note_native_error(
-					"init tail", rc_line, 0,
-					"Unable to write to file '" TALIH_PASS2_AEE_NODE
-					"': open() failed");
+				talih_pass2_vendor_aee.native_error =
+					talih_pass2_match_aee_error(rc_line);
 			else
 				talih_pass2_note_native_error("init tail", rc_line, 0, NULL);
 		}
@@ -6772,8 +6851,8 @@ static unsigned int talih_pass2_getcon_line(void)
 
 	if (task_pid_nr(current) != 1 || current->mm != READ_ONCE(talih_pass2_second_mm))
 		return 0;
-	if (line == TALIH_PASS2_PRNG || line == TALIH_PASS2_BSSL32 ||
-	    line == TALIH_PASS2_BSSL64 || line == 552 || line == 559 ||
+	if (line == TALIH_PASS2_PRNG || talih_pass2_bssl_index(line) >= 0 ||
+	    line == 552 || line == 559 ||
 	    (line >= 562 && line <= 564))
 		return line;
 	return 0;
@@ -6949,9 +7028,16 @@ bool talih_pass2_volatile_scope(void)
 	       talih_pass2_current_binder(false) >= 0 || talih_pass2_framework_worker();
 }
 
+static bool talih_pass2_bssl_marker_window(void)
+{
+	int i = talih_pass2_bssl_current();
+
+	return i >= 0 && i < TALIH_PASS2_BSSL_SYSTEM_FIRST;
+}
+
 bool talih_pass2_volatile_dentry(const struct dentry *dentry)
 {
-	return talih_pass2_bssl_current() >= 0 &&
+	return talih_pass2_bssl_marker_window() &&
 	       dentry->d_parent == talih_pass2_bssl_root.dentry;
 }
 
@@ -6968,7 +7054,7 @@ bool talih_pass2_volatile_inode(const struct inode *inode)
 	    inode == d_backing_inode(talih_pass2_manager->property.dentry))
 		return true;
 	return magic == SOCKFS_MAGIC || magic == PIPEFS_MAGIC || magic == ANON_INODE_FS_MAGIC ||
-	       (talih_pass2_bssl_current() >= 0 &&
+	       (talih_pass2_bssl_marker_window() &&
 		inode->i_sb == talih_pass2_bssl_root.dentry->d_sb);
 }
 
@@ -7183,8 +7269,8 @@ void talih_pass2_note_apex_reap(struct task_struct *task, int status)
 			continue;
 		WRITE_ONCE(state->status, status);
 		WRITE_ONCE(state->reaped, true);
-		pr_info("TALIH_PASS2_DIAG: PID 1 reaped boringssl %u pid=%d status=%#x\n",
-			i ? 64 : 32, task_pid_nr(task), status);
+		pr_info("TALIH_PASS2_DIAG: PID 1 reaped boringssl %s pid=%d status=%#x\n",
+			talih_pass2_bssl_images[i].path, task_pid_nr(task), status);
 		return;
 	}
 	if (task == READ_ONCE(talih_pass2_linker_task)) {
@@ -7570,6 +7656,8 @@ enum talih_pass2_service {
 	TALIH_PASS2_EXEC_PRNG,
 	TALIH_PASS2_EXEC_BSSL32,
 	TALIH_PASS2_EXEC_BSSL64,
+	TALIH_PASS2_EXEC_SYSTEM_BSSL32,
+	TALIH_PASS2_EXEC_SYSTEM_BSSL64,
 	TALIH_PASS2_EXEC_CORE,
 };
 
@@ -8016,20 +8104,30 @@ static int exec_binprm(struct linux_binprm *bprm)
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 	if (service_exec >= TALIH_PASS2_EXEC_CORE) {
 		talih_pass2_commit_core(service_exec - TALIH_PASS2_EXEC_CORE, ret);
-	} else if (service_exec == TALIH_PASS2_EXEC_BSSL32 ||
-		   service_exec == TALIH_PASS2_EXEC_BSSL64) {
+	} else if (service_exec >= TALIH_PASS2_EXEC_BSSL32 &&
+		   service_exec <= TALIH_PASS2_EXEC_SYSTEM_BSSL64) {
 		unsigned int i = service_exec - TALIH_PASS2_EXEC_BSSL32;
 		const struct talih_pass2_bssl_image *image = &talih_pass2_bssl_images[i];
 
 		if (ret >= 0) {
 			ret = talih_pass2_check_service_context(current->mm, image->interpreter,
 							image->domain);
+			if (!ret && i >= TALIH_PASS2_BSSL_SYSTEM_FIRST &&
+			    (from_kuid(&init_user_ns, current_uid()) != 9999 ||
+			     from_kuid(&init_user_ns, current_euid()) != 9999 ||
+			     !cap_isclear(current_cred()->cap_effective)))
+				ret = -EACCES;
 			if (ret) {
-				pr_info("TALIH_PASS2_DIAG: boringssl context rejected: %d\n", ret);
+				pr_info("TALIH_PASS2_DIAG: boringssl context %s rejected: %d\n",
+					image->path, ret);
 				do_exit(127 << 8);
 			}
 			WRITE_ONCE(talih_pass2_bssl_state[i].committed, true);
-			pr_info("TALIH_PASS2_DIAG: boringssl %u exec committed\n", i ? 64 : 32);
+			pr_info("TALIH_PASS2_DIAG: boringssl %s exec committed pid=%d\n",
+				image->path, task_pid_nr(current));
+		} else {
+			pr_info("TALIH_PASS2_DIAG: boringssl %s exec failed: %d\n",
+				image->path, ret);
 		}
 	} else if (service_exec == TALIH_PASS2_EXEC_PRNG) {
 		if (ret >= 0) {
