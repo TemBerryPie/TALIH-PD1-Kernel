@@ -2831,6 +2831,7 @@ static struct {
 } talih_pass2_meta;
 static unsigned int talih_pass2_tail_next, talih_pass2_camera_next, talih_pass2_init_end_next;
 static unsigned int talih_pass2_late_next;
+static bool talih_pass2_late_bootprof_eacces;
 static struct {
 	const struct talih_pass2_rc_command *entry;
 	struct path root, node;
@@ -4165,7 +4166,8 @@ static bool talih_pass2_trace_match(const char *name)
 
 	/* 等准备阶段发布已固定的 tracefs 对象。 */
 	entry = smp_load_acquire(&talih_pass2_trace_mode.entry);
-	return entry && name && !strcmp(name, entry->args[2]);
+	return entry && name && task_pid_nr(current) == 1 &&
+	       current->mm == READ_ONCE(talih_pass2_second_mm) && !strcmp(name, entry->args[2]);
 }
 
 static int talih_pass2_trace_lookup(struct path *path, int result, bool o_path)
@@ -5144,12 +5146,17 @@ static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
 static void talih_pass2_finish_late(unsigned int i, u32 tag)
 {
 	const struct talih_pass2_rc_command *entry;
+	bool bootprof_denied;
 	int ret;
 
 	if (i != talih_pass2_late_next || i >= ARRAY_SIZE(talih_pass2_late_commands))
 		talih_pass2_stop_service(-EIO);
 	entry = &talih_pass2_late_commands[i];
-	ret = tag ? -EIO : 0;
+	/* 只记录主 L618 的原生拒绝；它不是后续触发器的启动依赖。 */
+	bootprof_denied = !i && tag == 1 && talih_pass2_late_bootprof_eacces;
+	ret = tag && !bootprof_denied ? -EIO : 0;
+	if (bootprof_denied)
+		pr_info("TALIH_PASS2_DIAG: late-init bootprof open denial preserved\n");
 	if (i >= TALIH_PASS2_LATE_ATRACE && !strcmp(entry->args[0], "chmod"))
 		ret = talih_pass2_finish_trace(entry, tag);
 	else
@@ -6012,6 +6019,13 @@ static bool talih_pass2_match_cmdline_error(u32 line)
 	return talih_pass2_note_native_error("init tail", line, -result, message);
 }
 
+static bool talih_pass2_match_late_bootprof_error(void)
+{
+	const char *message = "Unable to write to file '/proc/bootprof': open() failed";
+
+	return talih_pass2_note_native_error("late-init", 618, EACCES, message);
+}
+
 static void talih_pass2_capture_followup_result(struct callback_head *work)
 {
 	unsigned int line = talih_pass2_followup_line;
@@ -6021,13 +6035,17 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	talih_pass2_sdcard_eexist = false;
 	talih_pass2_usbotg.native_erofs = false;
 	talih_pass2_vendor_aee.native_error = false;
+	talih_pass2_late_bootprof_eacces = false;
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
 			talih_pass2_note_native_error("start", line, 0, NULL);
 		} else if (line >= TALIH_PASS2_LATE_START) {
 			unsigned int i = line - TALIH_PASS2_LATE_START;
 
-			if (i < ARRAY_SIZE(talih_pass2_late_commands))
+			if (!i)
+				talih_pass2_late_bootprof_eacces =
+					talih_pass2_match_late_bootprof_error();
+			else if (i < ARRAY_SIZE(talih_pass2_late_commands))
 				talih_pass2_note_native_error("late-init",
 							     talih_pass2_late_commands[i].line,
 							     0, NULL);
