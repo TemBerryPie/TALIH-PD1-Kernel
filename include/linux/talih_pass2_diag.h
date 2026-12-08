@@ -46,6 +46,9 @@ int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *p
 int talih_pass2_guard_camera_limit_open(const struct file *file, int result);
 int talih_pass2_begin_camera_oom_open(const char *name, int flags);
 void talih_pass2_note_camera_oom_open(const char *name, int result);
+int talih_pass2_begin_late_miui_mkdir(const struct path *parent, const struct dentry *child,
+					umode_t mode);
+void talih_pass2_note_late_miui_mkdir(int result);
 int talih_pass2_check_camera_limit_file(const struct file *file);
 void talih_pass2_note_camera_limit(int result, bool attempted);
 struct cgroup_subsys_state;
@@ -390,6 +393,16 @@ static inline void talih_pass2_note_camera_oom_open(const char *name, int result
 }
 
 static inline void talih_pass2_note_camera_limit(int result, bool attempted)
+{
+}
+
+static inline int talih_pass2_begin_late_miui_mkdir(const struct path *parent,
+						 const struct dentry *child, umode_t mode)
+{
+	return 0;
+}
+
+static inline void talih_pass2_note_late_miui_mkdir(int result)
 {
 }
 

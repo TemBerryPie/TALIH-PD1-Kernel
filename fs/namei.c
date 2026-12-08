@@ -4180,7 +4180,11 @@ retry:
 		mode &= ~current_umask();
 	error = security_path_mkdir(&path, dentry, mode);
 	if (!error)
+		error = talih_pass2_begin_late_miui_mkdir(&path, dentry, mode);
+	if (!error) {
 		error = vfs_mkdir2(path.mnt, path.dentry->d_inode, dentry, mode);
+		talih_pass2_note_late_miui_mkdir(error);
+	}
 	done_path_create(&path, dentry);
 	if (retry_estale(error, lookup_flags)) {
 		lookup_flags |= LOOKUP_REVAL;
