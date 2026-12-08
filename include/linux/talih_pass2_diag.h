@@ -7,6 +7,7 @@
 struct dentry;
 struct dm_ioctl;
 struct file;
+struct iattr;
 struct inode;
 struct iovec;
 struct loop_info64;
@@ -15,6 +16,7 @@ struct path;
 struct sockaddr;
 struct socket;
 struct task_struct;
+struct vfsmount;
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 bool talih_pass2_apex_ra_inode(const struct inode *inode);
@@ -25,6 +27,8 @@ void talih_pass2_note_sdcard_create(const struct path *parent, struct dentry *li
 				   const char *target);
 bool talih_pass2_meta_window(const char *name);
 int talih_pass2_check_meta_lookup(const char *name, struct path *path, int result, bool o_path);
+int talih_pass2_guard_cmdline_attr(const struct vfsmount *mnt, struct dentry *dentry,
+				  const struct iattr *attr, int result);
 bool talih_pass2_usbotg_window(const char *name);
 int talih_pass2_check_usbotg_create(const char *name, const struct path *parent,
 				    const struct dentry *child, bool is_dir, int write_error);
@@ -142,6 +146,13 @@ static inline bool talih_pass2_meta_window(const char *name)
 
 static inline int talih_pass2_check_meta_lookup(const char *name, struct path *path,
 					      int result, bool o_path)
+{
+	return result;
+}
+
+static inline int talih_pass2_guard_cmdline_attr(const struct vfsmount *mnt,
+					       struct dentry *dentry,
+					       const struct iattr *attr, int result)
 {
 	return result;
 }

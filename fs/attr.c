@@ -17,6 +17,7 @@
 #include <linux/security.h>
 #include <linux/evm.h>
 #include <linux/ima.h>
+#include <linux/talih_pass2_diag.h>
 
 /**
  * setattr_prepare - check if attribute changes to a dentry are allowed
@@ -303,6 +304,7 @@ int notify_change2(struct vfsmount *mnt, struct dentry * dentry, struct iattr * 
 		return -EOVERFLOW;
 
 	error = security_inode_setattr(dentry, attr);
+	error = talih_pass2_guard_cmdline_attr(mnt, dentry, attr, error);
 	if (error)
 		return error;
 	error = try_break_deleg(inode, delegated_inode);
