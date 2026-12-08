@@ -2508,7 +2508,8 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 	struct nameidata nd;
 	if (IS_ERR(name))
 		return PTR_ERR(name);
-	if ((flags & LOOKUP_FOLLOW) && talih_pass2_lk_env_window(name->name)) {
+	if ((flags & LOOKUP_FOLLOW) && (talih_pass2_lk_env_window(name->name) ||
+				       talih_pass2_usbotg_window(name->name))) {
 		putname(name);
 		return -EPERM;
 	}
@@ -2532,6 +2533,10 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 		return -ENOENT;
 	}
 #endif
+	if (!retval && talih_pass2_usbotg_window(name->name)) {
+		path_put(path);
+		retval = -EPERM;
+	}
 	retval = talih_pass2_check_lk_lookup(name->name, path, retval, false);
 	talih_pass2_note_framework_lookup(name->name, retval);
 	putname(name);
@@ -3837,6 +3842,8 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	struct filename *fake_pathname;
 #endif
 
+	if (talih_pass2_usbotg_window(pathname->name))
+		return ERR_PTR(-EPERM);
 	if (talih_pass2_lk_env_window(pathname->name) &&
 	    (op->open_flag & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW))
 		return ERR_PTR(-EPERM);
@@ -3936,6 +3943,9 @@ static struct dentry *filename_create(int dfd, struct filename *name,
 	if (IS_ERR(dentry))
 		goto unlock;
 
+	error = talih_pass2_check_usbotg_create(name->name, path, dentry, is_dir, err2);
+	if (error)
+		goto fail;
 	error = -EEXIST;
 	if (d_is_positive(dentry))
 		goto fail;

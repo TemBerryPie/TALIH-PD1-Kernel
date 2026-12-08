@@ -1779,6 +1779,9 @@ struct talih_pass2_rc_command {
 
 #define TALIH_PASS2_TAIL_START 0x8100U
 #define TALIH_PASS2_INIT_USB_RC "/system/etc/init/hw/init.usb.rc"
+#define TALIH_PASS2_SYSTEM_AEE_RC "/system_ext/etc/init/hw/init.aee.rc"
+#define TALIH_PASS2_USBOTG_PATH "/storage/usbotg"
+#define TALIH_PASS2_COREDUMP_FILTER "/proc/self/coredump_filter"
 
 static const struct talih_pass2_rc_command talih_pass2_vm_commands[] = {
 	{ 567, { "mkdir", "/mnt/vm", "0755", "root", "root" } },
@@ -1809,10 +1812,12 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 	{ 58, { "write", "/dev/cpuset/system-background/cpus", "0-5" } },
 	{ 59, { "write", "/dev/cpuset/top-app/cpus", "0-7" } },
 	{ 4, { "mkdir", "/mnt/media_rw/usbotg", "0700", "media_rw", "media_rw" } },
-	{ 5, { "mkdir", "/storage/usbotg", "0700", "root", "root" } },
+	{ 5, { "mkdir", TALIH_PASS2_USBOTG_PATH, "0700", "root", "root" } },
+	{ 69, { "write", TALIH_PASS2_COREDUMP_FILTER, "39" } },
 };
 
-#define TALIH_PASS2_TAIL_PROJECT_FIRST (ARRAY_SIZE(talih_pass2_tail_commands) - 2)
+#define TALIH_PASS2_TAIL_SYSTEM_AEE (ARRAY_SIZE(talih_pass2_tail_commands) - 1)
+#define TALIH_PASS2_TAIL_PROJECT_FIRST (TALIH_PASS2_TAIL_SYSTEM_AEE - 2)
 #define TALIH_PASS2_PROJECT_RC "/vendor/etc/init/hw/init.project.rc"
 #define TALIH_PASS2_LK_ENV "/proc/lk_env"
 #define TALIH_PASS2_SDCARD_PATH "/mnt/sdcard"
@@ -3363,15 +3368,14 @@ static struct task_struct *talih_pass2_lk_vendor(unsigned long action)
 	return task;
 }
 
-static int talih_pass2_prepare_lk_env(unsigned long action, u32 line)
+static int talih_pass2_bind_vendor_init(unsigned long action, struct task_struct **taskp,
+					struct mm_struct **mmp)
 {
 	struct task_struct *task;
 	struct mm_struct *mm;
 	struct file *exe;
 	int ret;
 
-	if (READ_ONCE(talih_pass2_lk.task) || task_pid_nr(current) != 1)
-		return -EBUSY;
 	task = talih_pass2_lk_vendor(action);
 	if (IS_ERR(task))
 		return PTR_ERR(task);
@@ -3385,11 +3389,36 @@ static int talih_pass2_prepare_lk_env(unsigned long action, u32 line)
 	      mm == talih_pass2_second_mm ? -ENOEXEC : 0;
 	if (exe)
 		fput(exe);
+	if (ret) {
+		mmput(mm);
+		goto out_task;
+	}
+	*taskp = task;
+	*mmp = mm;
+	return 0;
+
+out_task:
+	put_task_struct(task);
+	return ret;
+}
+
+static int talih_pass2_prepare_lk_env(unsigned long action, u32 line)
+{
+	struct task_struct *task;
+	struct mm_struct *mm;
+	int ret;
+
+	if (READ_ONCE(talih_pass2_lk.task) || task_pid_nr(current) != 1)
+		return -EBUSY;
+	ret = talih_pass2_bind_vendor_init(action, &task, &mm);
 	if (ret)
-		goto out_mm;
+		return ret;
 	ret = talih_pass2_pin_lk_proc(&talih_pass2_lk.proc);
-	if (ret)
-		goto out_mm;
+	if (ret) {
+		mmput(mm);
+		put_task_struct(task);
+		return ret;
+	}
 
 	talih_pass2_lk.mm = mm;
 	talih_pass2_lk.line = line;
@@ -3397,12 +3426,6 @@ static int talih_pass2_prepare_lk_env(unsigned long action, u32 line)
 	/* 先装好 mm、proc 和阶段，再向实际查找发布窗口。 */
 	smp_store_release(&talih_pass2_lk.task, task);
 	return 0;
-
-out_mm:
-	mmput(mm);
-out_task:
-	put_task_struct(task);
-	return ret;
 }
 
 bool talih_pass2_lk_env_window(const char *name)
@@ -3466,6 +3489,8 @@ static const char *talih_pass2_tail_source(unsigned int i)
 {
 	if (!i)
 		return TALIH_PASS2_INIT_USB_RC;
+	if (i == TALIH_PASS2_TAIL_SYSTEM_AEE)
+		return TALIH_PASS2_SYSTEM_AEE_RC;
 	if (i >= TALIH_PASS2_TAIL_PROJECT_FIRST)
 		return TALIH_PASS2_PROJECT_RC;
 	return talih_pass2_rc_profiles[TALIH_PASS2_VENDOR_HW].path;
@@ -3502,12 +3527,151 @@ out:
 #endif
 }
 
-static int talih_pass2_check_project_dir(u32 line, umode_t type)
+static int talih_pass2_check_media_usbotg(umode_t type)
 {
-	if (line == 4)
-		return talih_pass2_check_init_child("/mnt/media_rw/usbotg", "/mnt/media_rw",
-						    TMPFS_MAGIC, type);
-	return talih_pass2_check_init_child("/storage/usbotg", "/storage", TMPFS_MAGIC, type);
+	return talih_pass2_check_init_child("/mnt/media_rw/usbotg", "/mnt/media_rw",
+					    TMPFS_MAGIC, type);
+}
+
+static struct {
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct path parent;
+	struct dentry *root;
+	bool denied, native_erofs;
+} talih_pass2_usbotg;
+
+static bool talih_pass2_ro_erofs(const struct path *path)
+{
+	struct super_block *sb = path->dentry->d_sb;
+
+	return !strcmp(sb->s_type->name, "erofs") && sb_rdonly(sb) &&
+	       __mnt_is_readonly(path->mnt);
+}
+
+static int talih_pass2_pin_usbotg_parent(struct path *parent)
+{
+	struct path child;
+	int ret = kern_path("/storage", LOOKUP_DIRECTORY, parent);
+
+	if (ret)
+		return ret;
+	ret = -EXDEV;
+	if (talih_pass2_ro_erofs(parent)) {
+		ret = kern_path(TALIH_PASS2_USBOTG_PATH, 0, &child);
+		if (ret == -ENOENT)
+			return 0;
+		if (!ret) {
+			path_put(&child);
+			ret = -EEXIST;
+		}
+	}
+	path_put(parent);
+	return ret;
+}
+
+static int talih_pass2_prepare_usbotg(unsigned long action)
+{
+	struct task_struct *task;
+	struct mm_struct *mm;
+	int ret;
+
+	if (READ_ONCE(talih_pass2_usbotg.task) || task_pid_nr(current) != 1)
+		return -EBUSY;
+	ret = talih_pass2_bind_vendor_init(action, &task, &mm);
+	if (ret)
+		return ret;
+	ret = talih_pass2_pin_usbotg_parent(&talih_pass2_usbotg.parent);
+	if (ret) {
+		mmput(mm);
+		put_task_struct(task);
+		return ret;
+	}
+	talih_pass2_usbotg.mm = mm;
+	talih_pass2_usbotg.root = talih_pass2_usbotg.parent.mnt->mnt_root;
+	talih_pass2_usbotg.denied = false;
+	/* 先固定父路径与子进程，再将唯一的探测窗口发布给 VFS。 */
+	smp_store_release(&talih_pass2_usbotg.task, task);
+	return 0;
+}
+
+bool talih_pass2_usbotg_window(const char *name)
+{
+	/* 与窗口发布配对；未开启时不触碰父路径。 */
+	return smp_load_acquire(&talih_pass2_usbotg.task) &&
+	       !strcmp(name, TALIH_PASS2_USBOTG_PATH);
+}
+
+int talih_pass2_check_usbotg_create(const char *name, const struct path *parent,
+				    const struct dentry *child, bool is_dir, int write_error)
+{
+	if (!talih_pass2_usbotg_window(name))
+		return 0;
+	if (!is_dir || current != READ_ONCE(talih_pass2_usbotg.task) ||
+	    current->mm != talih_pass2_usbotg.mm ||
+	    parent->dentry != talih_pass2_usbotg.parent.dentry ||
+	    parent->mnt->mnt_root != talih_pass2_usbotg.root ||
+	    !talih_pass2_ro_erofs(parent) || d_is_positive(child) || write_error != -EROFS)
+		return -EPERM;
+	/* 只消费原生 mnt_want_write() 的拒绝，filename_create 仍原样返回。 */
+	smp_store_release(&talih_pass2_usbotg.denied, true);
+	pr_info("TALIH_PASS2_DIAG: project L5 native mkdir pid=%d write=%d\n",
+		task_pid_nr(current), write_error);
+	return 0;
+}
+
+static int talih_pass2_finish_usbotg(u32 tag)
+{
+	struct path parent;
+	/* 只接受实际 mkdir 的拒绝，不接受仅有用户态错误文本。 */
+	bool denied = smp_load_acquire(&talih_pass2_usbotg.denied);
+	int ret = -EIO;
+
+	if (tag && denied && talih_pass2_usbotg.native_erofs) {
+		ret = talih_pass2_pin_usbotg_parent(&parent);
+		if (!ret) {
+			if (!path_equal(&parent, &talih_pass2_usbotg.parent))
+				ret = -EXDEV;
+			path_put(&parent);
+		}
+	}
+	pr_info("TALIH_PASS2_DIAG: project L5 read-only boundary denied=%d result=%d\n",
+		denied, ret);
+	if (!ret) {
+		struct task_struct *task = READ_ONCE(talih_pass2_usbotg.task);
+
+		WRITE_ONCE(talih_pass2_usbotg.task, NULL);
+		path_put(&talih_pass2_usbotg.parent);
+		mmput(talih_pass2_usbotg.mm);
+		put_task_struct(task);
+	}
+	return ret;
+}
+
+static int talih_pass2_check_coredump_filter(void)
+{
+	struct path proc, self, pid;
+	int ret = kern_path("/proc", LOOKUP_DIRECTORY, &proc);
+
+	if (ret)
+		return ret;
+	ret = -EXDEV;
+	if (!talih_pass2_is_proc_root(&proc) || __mnt_is_readonly(proc.mnt))
+		goto out;
+	ret = kern_path(TALIH_PASS2_COREDUMP_FILTER, LOOKUP_FOLLOW, &self);
+	if (ret)
+		goto out;
+	ret = kern_path("/proc/1/coredump_filter", 0, &pid);
+	if (!ret) {
+		if (self.mnt != proc.mnt || !path_equal(&self, &pid) ||
+		    !S_ISREG(d_inode(self.dentry)->i_mode))
+			ret = -EXDEV;
+		path_put(&pid);
+	}
+	path_put(&self);
+out:
+	path_put(&proc);
+	return ret;
 }
 
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
@@ -3521,7 +3685,8 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 	u32 line;
 	int ret;
 
-	if (i >= ARRAY_SIZE(talih_pass2_tail_commands) || subcontext != (i != 0) ||
+	if (i >= ARRAY_SIZE(talih_pass2_tail_commands) ||
+	    subcontext != (i && i < TALIH_PASS2_TAIL_SYSTEM_AEE) ||
 	    !talih_pass2_match_rc(&talih_pass2_tail_commands[i], action, cmd, begin, end,
 				 talih_pass2_tail_source(i)))
 		return -ECANCELED;
@@ -3570,9 +3735,12 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 		return talih_pass2_check_cpuset_tail(target);
 	case 4:
 		ret = talih_pass2_verify_rc(TALIH_PASS2_PROJECT_RC, 2138, 0xfb1b46f3);
-		return ret ? ret : talih_pass2_check_project_dir(line, 0);
+		return ret ? ret : talih_pass2_check_media_usbotg(0);
 	case 5:
-		return talih_pass2_check_project_dir(line, 0);
+		return talih_pass2_prepare_usbotg(action);
+	case 69:
+		ret = talih_pass2_verify_rc(TALIH_PASS2_SYSTEM_AEE_RC, 4299, 0x3946755f);
+		return ret ? ret : talih_pass2_check_coredump_filter();
 	default:
 		return -ECANCELED;
 	}
@@ -4031,7 +4199,7 @@ static void talih_pass2_followup_return(u32 tag)
 {
 	const struct talih_pass2_ram_mount *entry = talih_pass2_followup_mount;
 	unsigned int line = talih_pass2_followup_line;
-	bool sdcard_preserved = false;
+	bool accepted_error = false;
 
 	pr_info("TALIH_PASS2_DIAG: binder prefix line %u result=%u\n", line, tag);
 	if (line == 349) {
@@ -4105,11 +4273,30 @@ static void talih_pass2_followup_return(u32 tag)
 			if (ret)
 				talih_pass2_stop_service(ret);
 		}
-		if (!tag && i >= TALIH_PASS2_TAIL_PROJECT_FIRST) {
-			int ret = talih_pass2_check_project_dir(rc_line, S_IFDIR);
+		if (!tag && i == TALIH_PASS2_TAIL_PROJECT_FIRST) {
+			int ret = talih_pass2_check_media_usbotg(S_IFDIR);
 
 			pr_info("TALIH_PASS2_DIAG: project directory line=%u boundary=%d\n",
 				rc_line, ret);
+			if (ret)
+				talih_pass2_stop_service(ret);
+		}
+		if (i == TALIH_PASS2_TAIL_PROJECT_FIRST + 1) {
+			int ret = talih_pass2_finish_usbotg(tag);
+
+			if (ret)
+				talih_pass2_stop_service(ret);
+			accepted_error = true;
+		}
+		if (!tag && i == TALIH_PASS2_TAIL_SYSTEM_AEE) {
+			unsigned long filter = READ_ONCE(current->mm->flags) & MMF_DUMP_FILTER_MASK;
+			int ret;
+
+			filter >>= MMF_DUMP_FILTER_SHIFT;
+			ret = filter == 39 ? talih_pass2_check_coredump_filter() : -EIO;
+
+			pr_info("TALIH_PASS2_DIAG: system AEE coredump_filter=%#lx boundary=%d\n",
+				filter, ret);
 			if (ret)
 				talih_pass2_stop_service(ret);
 		}
@@ -4128,7 +4315,7 @@ static void talih_pass2_followup_return(u32 tag)
 			if (ret)
 				talih_pass2_stop_service(ret);
 			if (collision) {
-				sdcard_preserved = true;
+				accepted_error = true;
 				pr_info("TALIH_PASS2_DIAG: sdcard expected EEXIST; original link preserved\n");
 			}
 		}
@@ -4139,11 +4326,11 @@ static void talih_pass2_followup_return(u32 tag)
 			if (ret)
 				talih_pass2_stop_service(ret);
 		}
-		if (!tag || sdcard_preserved)
+		if (!tag || accepted_error)
 			talih_pass2_tail_next++;
 	}
 	/* 逐项验证预期的无副作用分支；其他原生错误仍按阶段停车。 */
-	if (tag && !sdcard_preserved && ((line >= 295 && line <= 308 && line != 300) ||
+	if (tag && !accepted_error && ((line >= 295 && line <= 308 && line != 300) ||
 				       (line >= 567 && line <= 572) ||
 				       line >= TALIH_PASS2_CONNECT_SNAPUSERD))
 		talih_pass2_stop_service(-EIO);
@@ -4193,7 +4380,8 @@ static u32 talih_pass2_action_tag(void)
 	return tag;
 }
 
-static bool talih_pass2_report_native_error(const char *scope, unsigned int line)
+static bool talih_pass2_note_native_error(const char *scope, unsigned int line,
+					   int code, const char *prefix)
 {
 	unsigned long result = untagged_addr(talih_pass2_result);
 	struct {
@@ -4223,8 +4411,7 @@ static bool talih_pass2_report_native_error(const char *scope, unsigned int line
 	message[len] = '\0';
 	pr_info("TALIH_PASS2_DIAG: native %s line=%u code=%d message=%s\n",
 		scope, line, error.code, message);
-	return line == 39 && error.code == EEXIST &&
-	       !strncmp(message, "symlink() failed", sizeof("symlink() failed") - 1);
+	return prefix && error.code == code && !strncmp(message, prefix, strlen(prefix));
 }
 
 static void talih_pass2_capture_followup_result(struct callback_head *work)
@@ -4234,15 +4421,26 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	/* 在 ExecuteCommand 析构 Result 前取值，等原生返回后才关门。 */
 	talih_pass2_followup_tag = talih_pass2_action_tag();
 	talih_pass2_sdcard_eexist = false;
+	talih_pass2_usbotg.native_erofs = false;
 	if (talih_pass2_followup_tag) {
-		if (line == 552 || line == 559 || (line >= 562 && line <= 564))
-			talih_pass2_report_native_error("start", line);
-		else if (line >= TALIH_PASS2_TAIL_START &&
-			 line - TALIH_PASS2_TAIL_START < ARRAY_SIZE(talih_pass2_tail_commands)) {
-			u32 rc_line = talih_pass2_tail_commands[line - TALIH_PASS2_TAIL_START].line;
+		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
+			talih_pass2_note_native_error("start", line, 0, NULL);
+		} else if (line >= TALIH_PASS2_TAIL_START &&
+			   line - TALIH_PASS2_TAIL_START < ARRAY_SIZE(talih_pass2_tail_commands)) {
+			unsigned int i = line - TALIH_PASS2_TAIL_START;
+			u32 rc_line = talih_pass2_tail_commands[i].line;
 
-			talih_pass2_sdcard_eexist = talih_pass2_report_native_error("init tail",
-										  rc_line);
+			if (rc_line == 39)
+				talih_pass2_sdcard_eexist =
+					talih_pass2_note_native_error("init tail", rc_line, EEXIST,
+								      "symlink() failed");
+			else if (i == TALIH_PASS2_TAIL_PROJECT_FIRST + 1)
+				talih_pass2_usbotg.native_erofs =
+					talih_pass2_note_native_error("init tail", rc_line, EROFS,
+								      "mkdir() failed on "
+								      TALIH_PASS2_USBOTG_PATH);
+			else
+				talih_pass2_note_native_error("init tail", rc_line, 0, NULL);
 		}
 	}
 	talih_pass2_followup_result_seen = true;
