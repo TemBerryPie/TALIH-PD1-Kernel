@@ -1977,6 +1977,20 @@ static const struct talih_pass2_rc_command talih_pass2_camera_commands[] = {
 	{ 128, { "chmod", "0666", TALIH_PASS2_CAM_MEMCG "/limit/cgroup.procs" } },
 };
 
+#define TALIH_PASS2_INIT_END_START 0x8300U
+#define TALIH_PASS2_INIT_END_CUST 1
+#define TALIH_PASS2_INIT_END_PROP 2
+#define TALIH_PASS2_RESERVE_NODE "/sys/kernel/reserve_pool/config"
+#define TALIH_PASS2_CUST_RC "/system_ext/etc/init/init.miui.cust.rc"
+#define TALIH_PASS2_MIUI_EXT_RC "/system_ext/etc/init/init.miui.ext.rc"
+
+static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
+	{ 129, { "chmod", "0664", TALIH_PASS2_RESERVE_NODE } },
+	{ 5, { "mkdir", "/cust", "0775", "system", "system" } },
+	{ 7, { "setprop", "sys.ota.type", "recovery" } },
+	{ 11, { "setprop", "sys.ota.type", "update_engine" } },
+};
+
 static const struct talih_pass2_rc_command talih_pass2_sdcard_system = {
 	349, { "symlink", TALIH_PASS2_SDCARD_TARGET, TALIH_PASS2_SDCARD_PATH },
 };
@@ -2363,6 +2377,7 @@ struct talih_pass2_meta_profile {
 	const char *name, *parent;
 	unsigned long magic;
 	umode_t mode;
+	bool pid1;
 };
 
 static const struct talih_pass2_meta_profile talih_pass2_lk_meta = {
@@ -2375,6 +2390,12 @@ static const struct talih_pass2_meta_profile talih_pass2_items_meta = {
 static const struct talih_pass2_meta_profile talih_pass2_cmdline_meta = {
 	"/proc/cmdline", "/proc", PROC_SUPER_MAGIC, 0440,
 };
+static const struct talih_pass2_meta_profile talih_pass2_reserve_meta = {
+	.name = TALIH_PASS2_RESERVE_NODE,
+	.parent = "/sys",
+	.magic = SYSFS_MAGIC,
+	.pid1 = true,
+};
 
 static struct {
 	struct task_struct *task;
@@ -2385,8 +2406,10 @@ static struct {
 	int cmdline_result;
 	bool o_path, seen, cmdline_vetoed, cmdline_error_matched;
 } talih_pass2_meta;
-static unsigned int talih_pass2_tail_next, talih_pass2_camera_next;
+static unsigned int talih_pass2_tail_next, talih_pass2_camera_next, talih_pass2_init_end_next;
 static int talih_pass2_tail_setprop_result;
+static struct path talih_pass2_cust_path;
+static bool talih_pass2_cust_erofs;
 static bool talih_pass2_mount_used;
 static bool talih_pass2_tmp_mounted, talih_pass2_config_mounted, talih_pass2_binder_mounted;
 static bool talih_pass2_apex_isolating;
@@ -3503,6 +3526,31 @@ static bool talih_pass2_meta_mode(const struct path *path, umode_t mode)
 	return S_ISREG(actual) && (actual & S_IALLUGO) == mode;
 }
 
+static int talih_pass2_check_reserve_ancestry(const struct path *root)
+{
+	struct path kernel, parent;
+	int ret = kern_path("/sys/kernel", 0, &kernel);
+
+	if (ret)
+		return ret;
+	ret = -EXDEV;
+	if (kernel.mnt != root->mnt || kernel.dentry->d_parent != root->dentry ||
+	    !d_is_dir(kernel.dentry))
+		goto out;
+	ret = kern_path("/sys/kernel/reserve_pool", 0, &parent);
+	if (ret == -ENOENT) {
+		ret = 0;
+	} else if (!ret) {
+		if (parent.mnt != root->mnt || parent.dentry->d_parent != kernel.dentry ||
+		    !d_is_dir(parent.dentry))
+			ret = -EXDEV;
+		path_put(&parent);
+	}
+out:
+	path_put(&kernel);
+	return ret;
+}
+
 static int talih_pass2_pin_meta(const struct talih_pass2_meta_profile *profile)
 {
 	struct path *root = &talih_pass2_meta.root;
@@ -3514,6 +3562,11 @@ static int talih_pass2_pin_meta(const struct talih_pass2_meta_profile *profile)
 	ret = -EXDEV;
 	if (root->dentry != root->mnt->mnt_root || root->dentry->d_sb->s_magic != profile->magic)
 		goto out_root;
+	if (profile == &talih_pass2_reserve_meta) {
+		ret = talih_pass2_check_reserve_ancestry(root);
+		if (ret)
+			goto out_root;
+	}
 	ret = kern_path(profile->name, 0, node);
 	pr_info("TALIH_PASS2_DIAG: %s boundary PID1 lookup=%d\n", kbasename(profile->name), ret);
 	if (ret == -ENOENT && !profile->mode)
@@ -3625,9 +3678,19 @@ static int talih_pass2_prepare_meta(unsigned long action, u32 line, bool o_path,
 
 	if (READ_ONCE(talih_pass2_meta.task) || task_pid_nr(current) != 1)
 		return -EBUSY;
-	ret = talih_pass2_bind_vendor_init(action, &task, &mm);
-	if (ret)
-		return ret;
+	if (profile->pid1) {
+		if (!current->mm || current->mm != READ_ONCE(talih_pass2_second_mm))
+			return -ENOEXEC;
+		mm = get_task_mm(current);
+		if (!mm)
+			return -ESRCH;
+		task = current;
+		get_task_struct(task);
+	} else {
+		ret = talih_pass2_bind_vendor_init(action, &task, &mm);
+		if (ret)
+			return ret;
+	}
 	ret = talih_pass2_pin_meta(profile);
 	if (ret) {
 		mmput(mm);
@@ -3695,6 +3758,10 @@ int talih_pass2_check_meta_lookup(const char *name, struct path *path, int resul
 		if (root.dentry != root.mnt->mnt_root ||
 		    root.dentry != talih_pass2_meta.root.dentry)
 			ret = -EXDEV;
+		if (!ret && profile == &talih_pass2_reserve_meta) {
+			ret = root.mnt == talih_pass2_meta.root.mnt ?
+			      talih_pass2_check_reserve_ancestry(&root) : -EXDEV;
+		}
 		path_put(&root);
 		if (ret)
 			return ret;
@@ -4308,6 +4375,118 @@ static void talih_pass2_finish_camera(unsigned int i, u32 tag)
 			talih_pass2_camera_next);
 }
 
+static int talih_pass2_get_cust(struct path *path)
+{
+	struct path root;
+	struct inode *inode;
+	struct super_block *sb;
+	bool same_root, ro;
+	umode_t mode;
+	int ret = kern_path("/", LOOKUP_DIRECTORY, &root);
+
+	if (ret)
+		return ret;
+	ret = kern_path("/cust", 0, path);
+	if (ret)
+		goto out;
+	inode = d_inode(path->dentry);
+	sb = inode->i_sb;
+	mode = READ_ONCE(inode->i_mode);
+	ro = __mnt_is_readonly(path->mnt) && sb_rdonly(sb);
+	same_root = path->mnt == root.mnt && path->dentry->d_parent == root.dentry &&
+		    root.dentry == root.mnt->mnt_root && root.dentry == sb->s_root;
+	pr_info("TALIH_PASS2_DIAG: cust object fs=%s ro=%d same_root=%d uid=%u gid=%u mode=%#o\n",
+		sb->s_type->name, ro, same_root, i_uid_read(inode), i_gid_read(inode), mode);
+	if (!same_root || !ro || strcmp(sb->s_type->name, "erofs") ||
+	    mode != (S_IFDIR | 0755) || i_uid_read(inode) || i_gid_read(inode)) {
+		path_put(path);
+		ret = -EXDEV;
+	}
+out:
+	path_put(&root);
+	return ret;
+}
+
+static const char *talih_pass2_init_end_source(unsigned int i)
+{
+	if (!i)
+		return TALIH_PASS2_CAMERA_RC;
+	if (i == TALIH_PASS2_INIT_END_CUST)
+		return TALIH_PASS2_CUST_RC;
+	return TALIH_PASS2_MIUI_EXT_RC;
+}
+
+static int talih_pass2_prepare_init_end(unsigned long action, unsigned long cmd,
+				       unsigned long begin, unsigned long end,
+				       bool subcontext, u16 *id)
+{
+	unsigned int i = talih_pass2_init_end_next;
+	const struct talih_pass2_rc_command *entry;
+	int ret;
+
+	if (subcontext || i >= ARRAY_SIZE(talih_pass2_init_end_commands))
+		return -ECANCELED;
+	entry = &talih_pass2_init_end_commands[i];
+	if (!talih_pass2_match_rc(entry, action, cmd, begin, end, talih_pass2_init_end_source(i)))
+		return -ECANCELED;
+	*id = TALIH_PASS2_INIT_END_START + i;
+	if (!i)
+		return talih_pass2_prepare_meta(action, entry->line, true,
+					       &talih_pass2_reserve_meta);
+	if (i == TALIH_PASS2_INIT_END_CUST) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_CUST_RC, 1191, 0x40f21eef);
+		if (ret)
+			return ret;
+		talih_pass2_cust_erofs = false;
+		return talih_pass2_get_cust(&talih_pass2_cust_path);
+	}
+	if (i == TALIH_PASS2_INIT_END_PROP) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_MIUI_EXT_RC, 16968, 0x2d181da1);
+		if (ret)
+			return ret;
+	}
+	WRITE_ONCE(talih_pass2_tail_setprop_result, -EINPROGRESS);
+	return 0;
+}
+
+static int talih_pass2_setprop_boundary(u32 line, u32 tag)
+{
+	int result = READ_ONCE(talih_pass2_tail_setprop_result);
+
+	pr_info("TALIH_PASS2_DIAG: init SetProperty line=%u native=%d tag=%u\n",
+		line, result, tag);
+	return tag || result != 1 ? -EIO : 0;
+}
+
+static void talih_pass2_finish_init_end(unsigned int i, u32 tag)
+{
+	const struct talih_pass2_rc_command *entry;
+	struct path path;
+	int ret;
+
+	if (i != talih_pass2_init_end_next || i >= ARRAY_SIZE(talih_pass2_init_end_commands))
+		talih_pass2_stop_service(-EIO);
+	entry = &talih_pass2_init_end_commands[i];
+	if (!i) {
+		ret = talih_pass2_finish_meta(entry->line, tag);
+	} else if (i == TALIH_PASS2_INIT_END_CUST) {
+		ret = tag == 1 && talih_pass2_cust_erofs ? talih_pass2_get_cust(&path) : -EIO;
+		if (!ret) {
+			if (!path_equal(&path, &talih_pass2_cust_path))
+				ret = -EXDEV;
+			path_put(&path);
+		}
+		path_put(&talih_pass2_cust_path);
+	} else {
+		ret = talih_pass2_setprop_boundary(entry->line, tag);
+	}
+	pr_info("TALIH_PASS2_DIAG: init end file=%s line=%u tag=%u boundary=%d\n",
+		kbasename(talih_pass2_init_end_source(i)), entry->line, tag, ret);
+	if (ret)
+		talih_pass2_stop_service(ret);
+	talih_pass2_init_end_next++;
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -4420,12 +4599,18 @@ static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 				      unsigned long end, bool subcontext)
 {
 	enum talih_pass2_followup_phase phase = talih_pass2_followup_phase;
+	bool init_tail = phase == TALIH_PASS2_MANAGER_INIT && talih_pass2_phase_last == 572;
 	u32 line = 0;
 	u16 id = 0;
 	int ret = -ECANCELED;
 
 	if (!command[0] || !talih_pass2_read_user(cmd + 0x50, &line, sizeof(line)))
 		goto out;
+	/* 尾部由各自的表和完成游标约束，不受旧前缀的总数限制。 */
+	if (!init_tail && talih_pass2_next_action >= TALIH_PASS2_FOLLOWUP_START + 448) {
+		ret = -E2BIG;
+		goto out;
+	}
 	if (phase == TALIH_PASS2_IMPORTS) {
 		if (!subcontext && talih_pass2_match_string(action + 0x58, "<Builtin Action>")) {
 			id = TALIH_PASS2_CONNECT_SNAPUSERD + talih_pass2_builtin_index;
@@ -4434,12 +4619,15 @@ static int talih_pass2_check_followup(unsigned long action, unsigned long cmd,
 			id = line;
 			ret = talih_pass2_check_import(action, line, begin, end, subcontext, &id);
 		}
-	} else if (phase == TALIH_PASS2_MANAGER_INIT && talih_pass2_phase_last == 572) {
+	} else if (init_tail) {
 		if (talih_pass2_tail_next < ARRAY_SIZE(talih_pass2_tail_commands))
 			ret = talih_pass2_prepare_init_tail(action, cmd, begin, end,
 						   subcontext, &id);
-		else
+		else if (talih_pass2_camera_next < ARRAY_SIZE(talih_pass2_camera_commands))
 			ret = talih_pass2_prepare_camera(action, cmd, begin, end, subcontext, &id);
+		else
+			ret = talih_pass2_prepare_init_end(action, cmd, begin, end,
+							  subcontext, &id);
 	} else if (!subcontext && phase == TALIH_PASS2_MANAGER_INIT && line >= 567 &&
 		   line <= 572 && talih_pass2_phase_last == (line == 567 ? 564 : line - 1) &&
 		   talih_pass2_match_rc(&talih_pass2_vm_commands[line - 567], action, cmd,
@@ -4876,6 +5064,11 @@ static void talih_pass2_followup_return(u32 tag)
 	int bssl = talih_pass2_bssl_index(line);
 	bool accepted_error = false;
 
+	if (line >= TALIH_PASS2_INIT_END_START) {
+		talih_pass2_finish_init_end(line - TALIH_PASS2_INIT_END_START, tag);
+		talih_pass2_followup_line = 0;
+		return;
+	}
 	if (line >= TALIH_PASS2_CAMERA_START) {
 		talih_pass2_finish_camera(line - TALIH_PASS2_CAMERA_START, tag);
 		talih_pass2_followup_line = 0;
@@ -4948,12 +5141,10 @@ static void talih_pass2_followup_return(u32 tag)
 		pr_info("TALIH_PASS2_DIAG: init tail returned file=%s line=%u result=%u\n",
 			kbasename(talih_pass2_tail_source(i)), rc_line, tag);
 		if (i >= TALIH_PASS2_TAIL_PERFETTO) {
-			int result = READ_ONCE(talih_pass2_tail_setprop_result);
+			int ret = talih_pass2_setprop_boundary(rc_line, tag);
 
-			pr_info("TALIH_PASS2_DIAG: init SetProperty line=%u native=%d tag=%u\n",
-				rc_line, result, tag);
-			if (tag || result != 1)
-				talih_pass2_stop_service(-EIO);
+			if (ret)
+				talih_pass2_stop_service(ret);
 		}
 		if (rc_line == 47 || rc_line == 48 ||
 		    (i >= TALIH_PASS2_TAIL_ITEMS_FIRST && i < TALIH_PASS2_TAIL_SYSTEM_BSSL)) {
@@ -5152,6 +5343,17 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
 			talih_pass2_note_native_error("start", line, 0, NULL);
+		} else if (line >= TALIH_PASS2_INIT_END_START) {
+			unsigned int i = line - TALIH_PASS2_INIT_END_START;
+
+			if (i == TALIH_PASS2_INIT_END_CUST)
+				talih_pass2_cust_erofs =
+					talih_pass2_note_native_error("init end", 5, EROFS,
+								     "lchown failed on ");
+			else if (i < ARRAY_SIZE(talih_pass2_init_end_commands))
+				talih_pass2_note_native_error("init end",
+							     talih_pass2_init_end_commands[i].line,
+							     0, NULL);
 		} else if (line >= TALIH_PASS2_CAMERA_START) {
 			unsigned int i = line - TALIH_PASS2_CAMERA_START;
 
@@ -5294,8 +5496,6 @@ static int talih_pass2_action_hit(struct uprobe_consumer *self,
 	probe = container_of(self, struct talih_pass2_probe, consumer);
 	if (task_pid_nr(current) != 1 || instruction_pointer(regs) != probe->pc)
 		panic("TALIH_PASS2_DIAG: unexpected init action probe hit");
-	if (talih_pass2_next_action >= TALIH_PASS2_FOLLOWUP_START + 448)
-		panic("TALIH_PASS2_DIAG: init action after framework prefix");
 
 	if (probe->offset == 0xe8870UL) {
 		if (talih_pass2_action_active)
@@ -5593,10 +5793,13 @@ static int talih_pass2_tail_setprop_hit(struct uprobe_consumer *self, struct pt_
 {
 	struct talih_pass2_probe *probe = container_of(self, struct talih_pass2_probe, consumer);
 	unsigned int line = READ_ONCE(talih_pass2_followup_line);
+	bool tail = line >= TALIH_PASS2_TAIL_START + TALIH_PASS2_TAIL_PERFETTO &&
+		    line < TALIH_PASS2_TAIL_START + ARRAY_SIZE(talih_pass2_tail_commands);
+	bool end = line >= TALIH_PASS2_INIT_END_START + TALIH_PASS2_INIT_END_PROP &&
+		   line < TALIH_PASS2_INIT_END_START + ARRAY_SIZE(talih_pass2_init_end_commands);
 	u32 result = regs->regs[0];
 
-	if (line < TALIH_PASS2_TAIL_START + TALIH_PASS2_TAIL_PERFETTO ||
-	    line >= TALIH_PASS2_TAIL_START + ARRAY_SIZE(talih_pass2_tail_commands) ||
+	if ((!tail && !end) ||
 	    task_pid_nr(current) != 1 || current->mm != READ_ONCE(talih_pass2_second_mm) ||
 	    instruction_pointer(regs) != probe->pc || regs->regs[30] != probe->pc)
 		return 0;
