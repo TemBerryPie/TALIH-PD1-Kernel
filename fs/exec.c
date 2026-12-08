@@ -5369,6 +5369,7 @@ static struct {
 	bool attempted;
 	bool oom;
 	bool open_started;
+	bool open_invalid;
 	bool native_error;
 	int result;
 	int lsm_result;
@@ -5385,20 +5386,30 @@ static bool talih_pass2_camera_limit_scope(void)
 
 int talih_pass2_begin_camera_oom_open(const char *name, int flags)
 {
-	unsigned int mask = O_ACCMODE | O_NOFOLLOW | O_PATH | __O_TMPFILE |
-			    O_EXCL | O_APPEND | O_CREAT | O_TRUNC;
+	const int expected = O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC | O_LARGEFILE;
+	const int mutating = O_ACCMODE | O_CREAT | O_TRUNC | __O_TMPFILE;
 
-	if (!talih_pass2_camera_limit_scope() || !talih_pass2_camera_limit.oom ||
-	    strcmp(name, talih_pass2_camera_limit.name))
+	if (!talih_pass2_camera_limit_scope() || !talih_pass2_camera_limit.oom)
 		return 0;
+	if (strcmp(name, talih_pass2_camera_limit.name)) {
+		if (!(flags & mutating))
+			return 0;
+		talih_pass2_camera_limit.open_invalid = true;
+		return -EXDEV;
+	}
 	if (talih_pass2_camera_limit.open_started) {
-		WRITE_ONCE(talih_pass2_camera_limit.open_result, -EALREADY);
+		talih_pass2_camera_limit.open_invalid = true;
 		return -EALREADY;
 	}
 	talih_pass2_camera_limit.open_started = true;
-	if ((flags & mask) != (O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC))
+	/* 实装 WriteFile 的 open(0x88241) 经 arm64 VFS 规范化后不含 O_CLOEXEC。 */
+	if (flags != expected) {
+		talih_pass2_camera_limit.open_invalid = true;
+		pr_info("TALIH_PASS2_DIAG: late camera oom flags=%#x expected=%#x\n",
+			flags, expected);
 		return -EPERM;
-	return 0;
+	}
+	return talih_pass2_camera_limit.open_invalid ? -EPERM : 0;
 }
 
 int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *parent)
@@ -5407,7 +5418,8 @@ int talih_pass2_guard_camera_limit_parent(const char *name, const struct path *p
 
 	if (!talih_pass2_camera_limit_scope())
 		return 0;
-	if ((talih_pass2_camera_limit.oom && !talih_pass2_camera_limit.open_started) ||
+	if ((talih_pass2_camera_limit.oom && (!talih_pass2_camera_limit.open_started ||
+					    talih_pass2_camera_limit.open_invalid)) ||
 	    strcmp(name, talih_pass2_camera_limit.name) ||
 	    parent->mnt != talih_pass2_camera_limit.path.mnt ||
 	    parent->dentry != talih_pass2_camera_limit.parent)
@@ -5442,7 +5454,7 @@ int talih_pass2_guard_camera_limit_open(const struct file *file, int result)
 		return result;
 	ret = talih_pass2_check_camera_file(file);
 	if (ret > 0 && talih_pass2_camera_limit.oom) {
-		if (!talih_pass2_camera_limit.open_started)
+		if (!talih_pass2_camera_limit.open_started || talih_pass2_camera_limit.open_invalid)
 			return result ?: -EPERM;
 		/* 保留原生拒绝；通过安全检查也不调用目标文件的 f_op。 */
 		WRITE_ONCE(talih_pass2_camera_limit.lsm_result, result);
@@ -5483,6 +5495,7 @@ static int talih_pass2_prepare_camera_limit(const char *name, bool oom)
 	talih_pass2_camera_limit.name = name;
 	talih_pass2_camera_limit.oom = oom;
 	talih_pass2_camera_limit.open_started = false;
+	talih_pass2_camera_limit.open_invalid = false;
 	talih_pass2_camera_limit.native_error = false;
 	talih_pass2_camera_limit.lsm_result = -EINPROGRESS;
 	talih_pass2_camera_limit.open_result = -EINPROGRESS;
@@ -5510,7 +5523,8 @@ static int talih_pass2_finish_camera_limit(u32 tag)
 
 		ret = -EIO;
 		if (tag == 1 && !attempted && talih_pass2_camera_limit.open_started &&
-		    open == result && (denied || veto) && talih_pass2_camera_limit.native_error)
+		    !talih_pass2_camera_limit.open_invalid && open == result &&
+		    (denied || veto) && talih_pass2_camera_limit.native_error)
 			ret = veto ? 0 : result;
 	} else if (result == -EINPROGRESS || (!result && (!attempted || tag))) {
 		ret = -EIO;
@@ -5529,8 +5543,8 @@ static int talih_pass2_finish_camera_limit(u32 tag)
 	dput(talih_pass2_camera_limit.parent);
 	path_put(&talih_pass2_camera_limit.path);
 	if (talih_pass2_camera_limit.oom)
-		pr_info("TALIH_PASS2_DIAG: late camera oom open=%d raw=%d veto=%d tag=%u boundary=%d\n",
-			open, lsm, veto, tag, ret);
+		pr_info("TALIH_PASS2_DIAG: late camera oom open=%d raw=%d veto=%d invalid=%d tag=%u boundary=%d\n",
+			open, lsm, veto, talih_pass2_camera_limit.open_invalid, tag, ret);
 	else
 		pr_info("TALIH_PASS2_DIAG: late camera hard limit result=%d attempted=%d tag=%u boundary=%d\n",
 			result, attempted, tag, ret);
