@@ -36,6 +36,12 @@ int talih_pass2_begin_aee_open(const char *name, int flags);
 int talih_pass2_check_aee_parent(const char *name, const struct path *parent);
 int talih_pass2_guard_aee_file(const struct file *file, int result);
 void talih_pass2_note_aee_open(const char *name, int result);
+int talih_pass2_begin_absent_open(const char *name, int flags);
+int talih_pass2_check_absent_parent(const char *name, const struct path *parent);
+int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
+				 const struct dentry *leaf);
+void talih_pass2_note_absent_no_create(const char *name);
+void talih_pass2_note_absent_result(const char *name, int result);
 bool talih_pass2_apexd_scope(void);
 bool talih_pass2_core_file_open(const struct file *file);
 void talih_pass2_note_binder_open_stage(const struct path *path, const char *stage, int result);
@@ -326,6 +332,31 @@ static inline bool talih_pass2_linker_file(const struct file *file)
 static inline bool talih_pass2_restorecon_allowed(const struct dentry *dentry)
 {
 	return true;
+}
+
+static inline int talih_pass2_begin_absent_open(const char *name, int flags)
+{
+	return 0;
+}
+
+static inline int talih_pass2_check_absent_parent(const char *name,
+						 const struct path *parent)
+{
+	return 0;
+}
+
+static inline int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
+					       const struct dentry *leaf)
+{
+	return 0;
+}
+
+static inline void talih_pass2_note_absent_no_create(const char *name)
+{
+}
+
+static inline void talih_pass2_note_absent_result(const char *name, int result)
+{
 }
 
 static inline bool talih_pass2_apexd_scope(void)

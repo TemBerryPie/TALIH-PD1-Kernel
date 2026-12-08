@@ -3379,6 +3379,9 @@ static int lookup_open(struct nameidata *nd, struct path *path,
 		dentry = NULL;
 	}
 	if (dentry->d_inode) {
+		error = talih_pass2_check_absent_leaf(nd->name->name, &nd->path, dentry);
+		if (error)
+			goto out_dput;
 		/* Cached positive dentry: will open in f_op->open */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 		if (unlikely(dentry->d_inode->i_state & INODE_STATE_SUS_PATH) && likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC)) {
@@ -3463,11 +3466,16 @@ no_open:
 		}
 	}
 
+	error = talih_pass2_check_absent_leaf(nd->name->name, &nd->path, dentry);
+	if (error)
+		goto out_dput;
+
 	/* Negative dentry, just create the file */
 	if (!dentry->d_inode && (open_flag & O_CREAT)) {
 		*opened |= FILE_CREATED;
 		audit_inode_child(dir_inode, dentry, AUDIT_TYPE_CHILD_CREATE);
 		if (!dir_inode->i_op->create) {
+			talih_pass2_note_absent_no_create(nd->name->name);
 			error = -EACCES;
 			goto out_dput;
 		}
@@ -3544,6 +3552,9 @@ static int do_last(struct nameidata *nd,
 		if (error)
 			return error;
 
+		error = talih_pass2_check_absent_parent(nd->name->name, &nd->path);
+		if (error)
+			return error;
 		error = talih_pass2_check_aee_parent(nd->name->name, &nd->path);
 		if (error)
 			return error;
@@ -3850,6 +3861,9 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	if (talih_pass2_meta_window(pathname->name) &&
 	    (op->open_flag & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW))
 		return ERR_PTR(-EPERM);
+	error = talih_pass2_begin_absent_open(pathname->name, op->open_flag);
+	if (error)
+		return ERR_PTR(error);
 	error = talih_pass2_begin_aee_open(pathname->name, op->open_flag);
 	if (error)
 		return ERR_PTR(error);
@@ -3880,6 +3894,7 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 #endif
 	restore_nameidata();
 	talih_pass2_note_aee_open(pathname->name, PTR_ERR_OR_ZERO(filp));
+	talih_pass2_note_absent_result(pathname->name, PTR_ERR_OR_ZERO(filp));
 	return filp;
 }
 

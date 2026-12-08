@@ -2000,6 +2000,11 @@ static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
 #define TALIH_PASS2_LATE_START 0x8400U
 #define TALIH_PASS2_LATE_VENDOR 14
 #define TALIH_PASS2_LATE_ATRACE 16
+#define TALIH_PASS2_LATE_CAMERA 307
+#define TALIH_PASS2_MEMCG_LIMIT "/dev/memcg/camera/limit"
+#define TALIH_PASS2_UCLAMP_DIR "/dev/cpuctl/camera-daemon/limit-level3"
+#define TALIH_PASS2_UCLAMP_MIN TALIH_PASS2_UCLAMP_DIR "/cpu.uclamp.min"
+#define TALIH_PASS2_SYNTH_CONFIG "/system/etc/ftrace_synthetic_events.conf"
 #define TALIH_PASS2_ATRACE_RC "/system/etc/init/atrace.rc"
 #define TALIH_PASS2_TRACE_ROOT "/sys/kernel/tracing"
 #define TALIH_PASS2_TRACE_COMPAT "/sys/kernel/debug/tracing"
@@ -2412,6 +2417,36 @@ static const struct talih_pass2_rc_command talih_pass2_late_commands[] = {
 	{ 312, { "chmod", "0666", TALIH_PASS2_ATR("per_cpu/cpu23/trace") } },
 	{ 315, { "chmod", "0666", TALIH_PASS2_ATR("synthetic_events") } },
 	{ 316, { "chmod", "0666", TALIH_PASS2_ATR_DBG("synthetic_events") } },
+	{ 317, { "copy", TALIH_PASS2_SYNTH_CONFIG, TALIH_PASS2_ATR("synthetic_events") } },
+	{ 318, { "copy", TALIH_PASS2_SYNTH_CONFIG, TALIH_PASS2_ATR_DBG("synthetic_events") } },
+	{ 321, { "chmod", "0666", TALIH_PASS2_ATR("events/kmem/rss_stat/trigger") } },
+	{ 322, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/kmem/rss_stat/trigger") } },
+	{ 325, { "chmod", "0666", TALIH_PASS2_ATR("events/synthetic/rss_stat_throttled/enable") } },
+	{ 326, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/synthetic/rss_stat_throttled/enable") } },
+	{ 329, { "chmod", "0666", TALIH_PASS2_ATR("events/power/suspend_resume/trigger") } },
+	{ 330, { "chmod", "0666", TALIH_PASS2_ATR_DBG("events/power/suspend_resume/trigger") } },
+	{ 333, { "chmod", "0666",
+		 TALIH_PASS2_ATR("events/synthetic/suspend_resume_minimal/enable") } },
+	{ 334, { "chmod", "0666",
+		 TALIH_PASS2_ATR_DBG("events/synthetic/suspend_resume_minimal/enable") } },
+	{ 337, { "write", TALIH_PASS2_ATR_DBG("tracing_on"), "0" } },
+	{ 338, { "write", TALIH_PASS2_ATR("tracing_on"), "0" } },
+	{ 132, { "write", "/dev/cpuset/camera-daemon/limit-level0/cpus", "0-1" } },
+	{ 133, { "write", "/dev/cpuset/camera-daemon/limit-level1/cpus", "0-2" } },
+	{ 134, { "write", "/dev/cpuset/camera-daemon/limit-level2/cpus", "0-3" } },
+	{ 135, { "write", "/dev/cpuset/camera-daemon/limit-level3/cpus", "0-4" } },
+	{ 136, { "write", "/dev/cpuset/camera-daemon/limit-level4/cpus", "4-7" } },
+	{ 137, { "write", "/dev/cpuset/camera-daemon/limit-level5/cpus", "0-5" } },
+	{ 138, { "write", "/dev/cpuset/camera-daemon/limit-level6/cpus", "0-7" } },
+	{ 139, { "write", "/dev/cpuctl/camera-daemon/cpu.shares", "4096" } },
+	{ 140, { "write", "/dev/cpuctl/camera-daemon/limit-level0/cpu.shares", "8192" } },
+	{ 141, { "write", "/dev/cpuctl/camera-daemon/limit-level1/cpu.shares", "16384" } },
+	{ 142, { "write", "/dev/cpuctl/camera-daemon/limit-level2/cpu.shares", "8192" } },
+	{ 143, { "write", "/dev/cpuctl/camera-daemon/limit-level3/cpu.shares", "32768" } },
+	{ 144, { "write", TALIH_PASS2_UCLAMP_MIN, "50" } },
+	{ 145, { "write", "/dev/memcg/camera/provider/memory.soft_limit_in_bytes",
+		 "36818038505472" } },
 };
 
 static const struct talih_pass2_rc_command talih_pass2_sdcard_system = {
@@ -2832,6 +2867,13 @@ static struct {
 static unsigned int talih_pass2_tail_next, talih_pass2_camera_next, talih_pass2_init_end_next;
 static unsigned int talih_pass2_late_next;
 static bool talih_pass2_late_bootprof_eacces;
+static struct {
+	const struct talih_pass2_rc_command *entry;
+	const char *name;
+	struct path parent;
+	bool compat, opened, negative, no_create, native_error;
+	int result;
+} talih_pass2_absent;
 static struct {
 	const struct talih_pass2_rc_command *entry;
 	struct path root, node;
@@ -5099,13 +5141,239 @@ out:
 	return ret;
 }
 
+static bool talih_pass2_absent_match(const char *name)
+{
+	/* 窗口发布后才使用固定的路径和父对象。 */
+	return smp_load_acquire(&talih_pass2_absent.entry) && name && task_pid_nr(current) == 1 &&
+	       current->mm == READ_ONCE(talih_pass2_second_mm) &&
+	       !strcmp(name, talih_pass2_absent.name);
+}
+
+int talih_pass2_begin_absent_open(const char *name, int flags)
+{
+	unsigned int mask = O_ACCMODE | O_NOFOLLOW | O_PATH | __O_TMPFILE |
+			    O_EXCL | O_APPEND | O_CREAT | O_TRUNC;
+	int result;
+
+	if (!talih_pass2_absent_match(name))
+		return 0;
+	result = READ_ONCE(talih_pass2_absent.result);
+	if ((flags & mask) != (O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC) ||
+	    talih_pass2_absent.opened || (result != -EINPROGRESS && result != -EINTR))
+		return -EPERM;
+	talih_pass2_absent.negative = false;
+	talih_pass2_absent.no_create = false;
+	talih_pass2_absent.opened = true;
+	return 0;
+}
+
+int talih_pass2_check_absent_parent(const char *name, const struct path *parent)
+{
+	const struct inode_operations *ops;
+
+	if (!talih_pass2_absent_match(name))
+		return 0;
+	if (!talih_pass2_absent.opened || talih_pass2_absent.compat ||
+	    !path_equal(parent, &talih_pass2_absent.parent))
+		return -EXDEV;
+	ops = d_inode(parent->dentry)->i_op;
+	return ops->create || ops->atomic_open ? -EXDEV : 0;
+}
+
+int talih_pass2_check_absent_leaf(const char *name, const struct path *parent,
+				 const struct dentry *leaf)
+{
+	int ret;
+
+	if (!talih_pass2_absent_match(name))
+		return 0;
+	ret = talih_pass2_check_absent_parent(name, parent);
+	if (ret)
+		return ret;
+	if (leaf->d_parent != parent->dentry || d_in_lookup(leaf) || !d_is_negative(leaf))
+		return -EPERM;
+	talih_pass2_absent.negative = true;
+	return 0;
+}
+
+void talih_pass2_note_absent_no_create(const char *name)
+{
+	if (talih_pass2_absent_match(name) && talih_pass2_absent.opened &&
+	    talih_pass2_absent.negative)
+		talih_pass2_absent.no_create = true;
+}
+
+void talih_pass2_note_absent_result(const char *name, int result)
+{
+	if (!talih_pass2_absent_match(name) || !talih_pass2_absent.opened)
+		return;
+	talih_pass2_absent.opened = false;
+	/* 交付原生 open 的结果，不修改返回值。 */
+	smp_store_release(&talih_pass2_absent.result, result);
+}
+
+static bool talih_pass2_late_is_copy(const struct talih_pass2_rc_command *entry)
+{
+	return !strcmp(entry->args[0], "copy");
+}
+
+static int talih_pass2_absent_parent_path(const char *name, struct path *parent, bool compat)
+{
+	const struct inode_operations *ops;
+	int ret;
+
+	if (!strcmp(name, TALIH_PASS2_UCLAMP_MIN)) {
+		ret = talih_pass2_camera_target(TALIH_PASS2_UCLAMP_DIR, S_IFDIR, false, -1, 0);
+		if (ret)
+			return ret;
+		ret = kern_path(TALIH_PASS2_UCLAMP_DIR, 0, parent);
+	} else {
+		ret = talih_pass2_trace_root(parent, compat);
+	}
+	if (ret)
+		return ret;
+	ops = d_inode(parent->dentry)->i_op;
+	if (!compat && (ops->create || ops->atomic_open)) {
+		path_put(parent);
+		return -EXDEV;
+	}
+	return 0;
+}
+
+static int talih_pass2_expect_absent(const char *name)
+{
+	struct path path;
+	int ret = kern_path(name, 0, &path);
+
+	if (!ret) {
+		path_put(&path);
+		return -EEXIST;
+	}
+	return ret == -ENOENT ? 0 : ret;
+}
+
+static int talih_pass2_prepare_absent_open(const struct talih_pass2_rc_command *entry)
+{
+	const char *name = entry->args[talih_pass2_late_is_copy(entry) ? 2 : 1];
+	bool compat = talih_pass2_trace_compat(name);
+	int ret;
+
+	if (READ_ONCE(talih_pass2_absent.entry))
+		return -EBUSY;
+	ret = talih_pass2_absent_parent_path(name, &talih_pass2_absent.parent, compat);
+	if (ret)
+		return ret;
+	ret = talih_pass2_expect_absent(name);
+	if (ret) {
+		path_put(&talih_pass2_absent.parent);
+		return ret;
+	}
+	talih_pass2_absent.name = name;
+	talih_pass2_absent.compat = compat;
+	talih_pass2_absent.opened = false;
+	talih_pass2_absent.negative = false;
+	talih_pass2_absent.no_create = false;
+	talih_pass2_absent.native_error = false;
+	talih_pass2_absent.result = -EINPROGRESS;
+	/* 先确认无创建入口和正对象，再发布原生命令窗口。 */
+	smp_store_release(&talih_pass2_absent.entry, entry);
+	return 0;
+}
+
+static int talih_pass2_finish_absent_open(const struct talih_pass2_rc_command *entry, u32 tag)
+{
+	const char *name = talih_pass2_absent.name;
+	bool compat = talih_pass2_absent.compat;
+	/* 原生 open 返回后才读取负 dentry 回执。 */
+	int result = smp_load_acquire(&talih_pass2_absent.result);
+	bool negative = talih_pass2_absent.negative;
+	struct path parent;
+	int ret = -EIO;
+
+	WRITE_ONCE(talih_pass2_absent.entry, NULL);
+	if (!(compat ? !negative && result == -ENOENT :
+	      negative && (result == -EACCES || result == -ENOENT)))
+		goto out;
+	if (!(tag == 1 && talih_pass2_absent.native_error) &&
+	    !(!tag && result == -ENOENT && !talih_pass2_late_is_copy(entry)))
+		goto out;
+	ret = talih_pass2_absent_parent_path(name, &parent, compat);
+	if (ret)
+		goto out;
+	ret = path_equal(&parent, &talih_pass2_absent.parent) ?
+	      talih_pass2_expect_absent(name) : -EXDEV;
+	path_put(&parent);
+out:
+	path_put(&talih_pass2_absent.parent);
+	pr_info("TALIH_PASS2_DIAG: late missing line=%u open=%d negative=%d no_create=%d tag=%u boundary=%d\n",
+		entry->line, result, negative, talih_pass2_absent.no_create, tag, ret);
+	return ret;
+}
+
+static int talih_pass2_read_cgroup_value(const char *name, const char *expected)
+{
+	char buf[32];
+	struct file *file;
+	loff_t pos = 0;
+	ssize_t n;
+	int ret = talih_pass2_camera_target(name, S_IFREG, false, -1, 0);
+
+	if (ret)
+		return ret;
+	file = filp_open(name, O_RDONLY | O_NOFOLLOW, 0);
+	if (IS_ERR(file))
+		return PTR_ERR(file);
+	if (file_inode(file)->i_sb->s_magic != CGROUP_SUPER_MAGIC) {
+		fput(file);
+		return -EXDEV;
+	}
+	n = kernel_read(file, buf, sizeof(buf), &pos);
+	fput(file);
+	if (n < 0)
+		return n;
+	return n == strlen(expected) && !memcmp(buf, expected, n) ? 0 : -EBUSY;
+}
+
+static void talih_pass2_report_limit_snapshot(void)
+{
+	int tasks, memory, memsw;
+
+	tasks = talih_pass2_read_cgroup_value(TALIH_PASS2_MEMCG_LIMIT "/cgroup.procs", "");
+	memory = talih_pass2_read_cgroup_value(
+		TALIH_PASS2_MEMCG_LIMIT "/memory.usage_in_bytes", "0\n");
+	memsw = talih_pass2_read_cgroup_value(
+		TALIH_PASS2_MEMCG_LIMIT "/memory.memsw.usage_in_bytes", "0\n");
+	pr_info("TALIH_PASS2_DIAG: late camera limit snapshot procs=%d memory=%d memsw=%d\n",
+		tasks, memory, memsw);
+}
+
+static int talih_pass2_check_late_tracing_on(const char *name)
+{
+	struct path root, path;
+	int ret = talih_pass2_trace_root(&root, false);
+
+	if (ret)
+		return ret;
+	ret = kern_path(name, 0, &path);
+	if (!ret) {
+		if (path.mnt != root.mnt || path.dentry->d_parent != root.dentry ||
+		    !d_is_reg(path.dentry))
+			ret = -EXDEV;
+		path_put(&path);
+	}
+	path_put(&root);
+	return ret;
+}
+
 static const char *talih_pass2_late_source(unsigned int i)
 {
 	if (i < TALIH_PASS2_LATE_VENDOR)
 		return TALIH_PASS2_MAIN_RC;
 	if (i < TALIH_PASS2_LATE_ATRACE)
 		return talih_pass2_rc_profiles[TALIH_PASS2_VENDOR_HW].path;
-	return TALIH_PASS2_ATRACE_RC;
+	if (i < TALIH_PASS2_LATE_CAMERA)
+		return TALIH_PASS2_ATRACE_RC;
+	return TALIH_PASS2_CAMERA_RC;
 }
 
 static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
@@ -5119,6 +5387,13 @@ static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
 	const char *source;
 	int ret = 0;
 
+	static const struct talih_pass2_rc_command limit_stop = {
+		146, { "write", TALIH_PASS2_MEMCG_LIMIT "/memory.limit_in_bytes", "300m" },
+	};
+
+	if (i == ARRAY_SIZE(talih_pass2_late_commands) && !subcontext &&
+	    talih_pass2_match_rc(&limit_stop, action, cmd, begin, end, TALIH_PASS2_CAMERA_RC))
+		talih_pass2_report_limit_snapshot();
 	if (i >= ARRAY_SIZE(talih_pass2_late_commands) ||
 	    subcontext != (i >= TALIH_PASS2_LATE_VENDOR && i < TALIH_PASS2_LATE_ATRACE))
 		return -ECANCELED;
@@ -5133,10 +5408,27 @@ static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
 		ret = talih_pass2_verify_rc(source, vendor->size, vendor->crc);
 	else if (i == TALIH_PASS2_LATE_ATRACE)
 		ret = talih_pass2_verify_rc(source, 30363, 0x1120a114);
+	else if (i == TALIH_PASS2_LATE_CAMERA)
+		ret = talih_pass2_verify_rc(source, 11052, 0xbc24b3e2);
 	if (ret)
 		return ret;
-	if (i >= TALIH_PASS2_LATE_ATRACE && !strcmp(entry->args[0], "chmod"))
-		return talih_pass2_prepare_trace(entry);
+	if (i >= TALIH_PASS2_LATE_ATRACE && i < TALIH_PASS2_LATE_CAMERA) {
+		if (!strcmp(entry->args[0], "chmod"))
+			return talih_pass2_prepare_trace(entry);
+		if (talih_pass2_late_is_copy(entry)) {
+			ret = talih_pass2_verify_rc(TALIH_PASS2_SYNTH_CONFIG, 114, 0xa95bb6b4);
+			return ret ? ret : talih_pass2_prepare_absent_open(entry);
+		}
+		if (entry->line == 337)
+			return talih_pass2_prepare_absent_open(entry);
+		if (entry->line == 338)
+			return talih_pass2_check_late_tracing_on(entry->args[1]);
+	}
+	if (i >= TALIH_PASS2_LATE_CAMERA) {
+		if (entry->line == 144)
+			return talih_pass2_prepare_absent_open(entry);
+		return talih_pass2_check_camera(entry, false);
+	}
 	if (!strcmp(entry->args[0], "write"))
 		return talih_pass2_late_node(entry->args[1], i == TALIH_PASS2_LATE_VENDOR + 1 ?
 					    SYSFS_MAGIC : PROC_SUPER_MAGIC);
@@ -5146,20 +5438,27 @@ static int talih_pass2_prepare_late(unsigned long action, unsigned long cmd,
 static void talih_pass2_finish_late(unsigned int i, u32 tag)
 {
 	const struct talih_pass2_rc_command *entry;
-	bool bootprof_denied;
+	bool bootprof_denied, trace;
 	int ret;
 
 	if (i != talih_pass2_late_next || i >= ARRAY_SIZE(talih_pass2_late_commands))
 		talih_pass2_stop_service(-EIO);
 	entry = &talih_pass2_late_commands[i];
-	/* 只记录主 L618 的原生拒绝；它不是后续触发器的启动依赖。 */
-	bootprof_denied = !i && tag == 1 && talih_pass2_late_bootprof_eacces;
+	trace = i >= TALIH_PASS2_LATE_ATRACE && i < TALIH_PASS2_LATE_CAMERA &&
+		!strcmp(entry->args[0], "chmod");
+	/* 仅接受已匹配的非必要 bootprof 打点拒绝。 */
+	bootprof_denied = tag == 1 && !i && talih_pass2_late_bootprof_eacces;
 	ret = tag && !bootprof_denied ? -EIO : 0;
 	if (bootprof_denied)
-		pr_info("TALIH_PASS2_DIAG: late-init bootprof open denial preserved\n");
-	if (i >= TALIH_PASS2_LATE_ATRACE && !strcmp(entry->args[0], "chmod"))
+		pr_info("TALIH_PASS2_DIAG: late-init bootprof open denial preserved line=%u\n",
+			entry->line);
+	if (READ_ONCE(talih_pass2_absent.entry) == entry)
+		ret = talih_pass2_finish_absent_open(entry, tag);
+	else if (trace)
 		ret = talih_pass2_finish_trace(entry, tag);
-	else
+	else if (!ret && i >= TALIH_PASS2_LATE_CAMERA)
+		ret = talih_pass2_check_camera(entry, true);
+	if (!trace)
 		pr_info("TALIH_PASS2_DIAG: late-init file=%s line=%u tag=%u boundary=%d\n",
 			kbasename(talih_pass2_late_source(i)), entry->line, tag, ret);
 	if (ret)
@@ -6019,11 +6318,36 @@ static bool talih_pass2_match_cmdline_error(u32 line)
 	return talih_pass2_note_native_error("init tail", line, -result, message);
 }
 
-static bool talih_pass2_match_late_bootprof_error(void)
+static bool talih_pass2_match_late_bootprof_error(u32 line)
 {
 	const char *message = "Unable to write to file '/proc/bootprof': open() failed";
 
-	return talih_pass2_note_native_error("late-init", 618, EACCES, message);
+	return talih_pass2_note_native_error("late-init", line, EACCES, message);
+}
+
+static bool talih_pass2_match_absent_error(const struct talih_pass2_rc_command *entry)
+{
+	/* 先核真实 open，再读对应的 RC 错误对象。 */
+	int result = smp_load_acquire(&talih_pass2_absent.result);
+	const char *name = talih_pass2_absent.name;
+	unsigned long object = untagged_addr(talih_pass2_result);
+	int code = -result, native_code;
+	char text[192];
+
+	if (result != -EACCES && result != -ENOENT)
+		return talih_pass2_note_native_error("late-init", entry->line, 0, NULL);
+	if (talih_pass2_late_is_copy(entry)) {
+		/* copy 外层可能没有 errno；原始值由 open 回执独立约束。 */
+		if (talih_pass2_read_user(object + 0x18, &native_code, sizeof(native_code)) &&
+		    !native_code)
+			code = 0;
+		scnprintf(text, sizeof(text),
+			  "Could not write to output file '%s': Unable to write to file '%s': open() failed",
+			  name, name);
+	} else {
+		scnprintf(text, sizeof(text), "Unable to write to file '%s': open() failed", name);
+	}
+	return talih_pass2_note_native_error("late-init", entry->line, code, text);
 }
 
 static void talih_pass2_capture_followup_result(struct callback_head *work)
@@ -6041,14 +6365,18 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 			talih_pass2_note_native_error("start", line, 0, NULL);
 		} else if (line >= TALIH_PASS2_LATE_START) {
 			unsigned int i = line - TALIH_PASS2_LATE_START;
+			const struct talih_pass2_rc_command *entry;
 
+			entry = i < ARRAY_SIZE(talih_pass2_late_commands) ?
+				&talih_pass2_late_commands[i] : NULL;
 			if (!i)
 				talih_pass2_late_bootprof_eacces =
-					talih_pass2_match_late_bootprof_error();
-			else if (i < ARRAY_SIZE(talih_pass2_late_commands))
-				talih_pass2_note_native_error("late-init",
-							     talih_pass2_late_commands[i].line,
-							     0, NULL);
+					talih_pass2_match_late_bootprof_error(618);
+			else if (entry && READ_ONCE(talih_pass2_absent.entry) == entry)
+				talih_pass2_absent.native_error =
+					talih_pass2_match_absent_error(entry);
+			else if (entry)
+				talih_pass2_note_native_error("late-init", entry->line, 0, NULL);
 		} else if (line >= TALIH_PASS2_INIT_END_START) {
 			unsigned int i = line - TALIH_PASS2_INIT_END_START;
 
