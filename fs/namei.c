@@ -2508,7 +2508,7 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 	struct nameidata nd;
 	if (IS_ERR(name))
 		return PTR_ERR(name);
-	if ((flags & LOOKUP_FOLLOW) && (talih_pass2_lk_env_window(name->name) ||
+	if ((flags & LOOKUP_FOLLOW) && (talih_pass2_meta_window(name->name) ||
 				       talih_pass2_usbotg_window(name->name))) {
 		putname(name);
 		return -EPERM;
@@ -2537,7 +2537,7 @@ static int filename_lookup(int dfd, struct filename *name, unsigned flags,
 		path_put(path);
 		retval = -EPERM;
 	}
-	retval = talih_pass2_check_lk_lookup(name->name, path, retval, false);
+	retval = talih_pass2_check_meta_lookup(name->name, path, retval, false);
 	talih_pass2_note_framework_lookup(name->name, retval);
 	putname(name);
 	return retval;
@@ -3544,6 +3544,9 @@ static int do_last(struct nameidata *nd,
 		if (error)
 			return error;
 
+		error = talih_pass2_check_aee_parent(nd->name->name, &nd->path);
+		if (error)
+			return error;
 		audit_inode(nd->name, dir, LOOKUP_PARENT);
 		/* trailing slashes? */
 		if (unlikely(nd->last.name[nd->last.len]))
@@ -3761,7 +3764,7 @@ static int do_o_path(struct nameidata *nd, unsigned flags, struct file *file)
 	struct path path;
 	int error = path_lookupat(nd, flags, &path);
 
-	error = talih_pass2_check_lk_lookup(nd->name ? nd->name->name : NULL, &path, error, true);
+	error = talih_pass2_check_meta_lookup(nd->name ? nd->name->name : NULL, &path, error, true);
 	if (!error) {
 		audit_inode(nd->name, path.dentry, 0);
 		error = vfs_open(&path, file, current_cred());
@@ -3836,7 +3839,7 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 		const struct open_flags *op)
 {
 	struct nameidata nd;
-	int flags = op->lookup_flags;
+	int flags = op->lookup_flags, error;
 	struct file *filp;
 #ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
 	struct filename *fake_pathname;
@@ -3844,9 +3847,12 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 
 	if (talih_pass2_usbotg_window(pathname->name))
 		return ERR_PTR(-EPERM);
-	if (talih_pass2_lk_env_window(pathname->name) &&
+	if (talih_pass2_meta_window(pathname->name) &&
 	    (op->open_flag & (O_PATH | O_NOFOLLOW)) != (O_PATH | O_NOFOLLOW))
 		return ERR_PTR(-EPERM);
+	error = talih_pass2_begin_aee_open(pathname->name, op->open_flag);
+	if (error)
+		return ERR_PTR(error);
 	set_nameidata(&nd, dfd, pathname);
 	filp = path_openat(&nd, op, flags | LOOKUP_RCU);
 	if (unlikely(filp == ERR_PTR(-ECHILD)))
@@ -3873,6 +3879,7 @@ struct file *do_filp_open(int dfd, struct filename *pathname,
 	}
 #endif
 	restore_nameidata();
+	talih_pass2_note_aee_open(pathname->name, PTR_ERR_OR_ZERO(filp));
 	return filp;
 }
 

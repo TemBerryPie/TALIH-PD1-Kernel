@@ -1780,6 +1780,8 @@ struct talih_pass2_rc_command {
 #define TALIH_PASS2_TAIL_START 0x8100U
 #define TALIH_PASS2_INIT_USB_RC "/system/etc/init/hw/init.usb.rc"
 #define TALIH_PASS2_SYSTEM_AEE_RC "/system_ext/etc/init/hw/init.aee.rc"
+#define TALIH_PASS2_VENDOR_AEE_RC "/vendor/etc/init/hw/init.aee.rc"
+#define TALIH_PASS2_AEE_NODE "/proc/aed/generate-oops"
 #define TALIH_PASS2_USBOTG_PATH "/storage/usbotg"
 #define TALIH_PASS2_COREDUMP_FILTER "/proc/self/coredump_filter"
 
@@ -1814,10 +1816,17 @@ static const struct talih_pass2_rc_command talih_pass2_tail_commands[] = {
 	{ 4, { "mkdir", "/mnt/media_rw/usbotg", "0700", "media_rw", "media_rw" } },
 	{ 5, { "mkdir", TALIH_PASS2_USBOTG_PATH, "0700", "root", "root" } },
 	{ 69, { "write", TALIH_PASS2_COREDUMP_FILTER, "39" } },
+	{ 2, { "write", TALIH_PASS2_AEE_NODE, "aee0" } },
+	{ 2, { "chmod", "0660", "/dev/items" } },
+	{ 3, { "chown", "system", "system", "/dev/items" } },
+	{ 4, { "chmod", "0444", "/proc/cmdline" } },
 };
 
-#define TALIH_PASS2_TAIL_SYSTEM_AEE (ARRAY_SIZE(talih_pass2_tail_commands) - 1)
-#define TALIH_PASS2_TAIL_PROJECT_FIRST (TALIH_PASS2_TAIL_SYSTEM_AEE - 2)
+#define TALIH_PASS2_TAIL_PROJECT_FIRST 17
+#define TALIH_PASS2_TAIL_SYSTEM_AEE (TALIH_PASS2_TAIL_PROJECT_FIRST + 2)
+#define TALIH_PASS2_TAIL_VENDOR_AEE (TALIH_PASS2_TAIL_SYSTEM_AEE + 1)
+#define TALIH_PASS2_TAIL_ITEMS_FIRST (TALIH_PASS2_TAIL_VENDOR_AEE + 1)
+#define TALIH_PASS2_ITEMS_RC "/vendor/etc/init/hw/init.items.rc"
 #define TALIH_PASS2_PROJECT_RC "/vendor/etc/init/hw/init.project.rc"
 #define TALIH_PASS2_LK_ENV "/proc/lk_env"
 #define TALIH_PASS2_SDCARD_PATH "/mnt/sdcard"
@@ -2184,13 +2193,30 @@ static struct path talih_pass2_mount_target, talih_pass2_restorecon_root;
 static struct path talih_pass2_vm_root, talih_pass2_stune_root;
 static struct path talih_pass2_sdcard_parent, talih_pass2_sdcard_original;
 static struct inode *talih_pass2_sdcard_inode;
+struct talih_pass2_meta_profile {
+	const char *name, *parent;
+	unsigned long magic;
+	umode_t mode;
+};
+
+static const struct talih_pass2_meta_profile talih_pass2_lk_meta = {
+	TALIH_PASS2_LK_ENV, "/proc", PROC_SUPER_MAGIC,
+};
+static const struct talih_pass2_meta_profile talih_pass2_items_meta = {
+	"/dev/items", "/dev", TMPFS_MAGIC,
+};
+static const struct talih_pass2_meta_profile talih_pass2_cmdline_meta = {
+	"/proc/cmdline", "/proc", PROC_SUPER_MAGIC, 0444,
+};
+
 static struct {
 	struct task_struct *task;
 	struct mm_struct *mm;
-	struct path proc;
+	const struct talih_pass2_meta_profile *profile;
+	struct path root, node;
 	u32 line;
-	bool missed;
-} talih_pass2_lk;
+	bool o_path, seen;
+} talih_pass2_meta;
 static unsigned int talih_pass2_tail_next;
 static bool talih_pass2_mount_used;
 static bool talih_pass2_tmp_mounted, talih_pass2_config_mounted, talih_pass2_binder_mounted;
@@ -3301,30 +3327,41 @@ static bool talih_pass2_is_proc_root(const struct path *path)
 	       path->dentry->d_sb->s_magic == PROC_SUPER_MAGIC;
 }
 
-static int talih_pass2_pin_lk_proc(struct path *proc)
+static bool talih_pass2_meta_mode(const struct path *path, umode_t mode)
 {
-	struct path path;
-	int ret = kern_path("/proc", LOOKUP_DIRECTORY, proc);
+	umode_t actual = READ_ONCE(d_inode(path->dentry)->i_mode);
+
+	return S_ISREG(actual) && (actual & S_IALLUGO) == mode;
+}
+
+static int talih_pass2_pin_meta(const struct talih_pass2_meta_profile *profile)
+{
+	struct path *root = &talih_pass2_meta.root;
+	struct path *node = &talih_pass2_meta.node;
+	int ret = kern_path(profile->parent, LOOKUP_DIRECTORY, root);
 
 	if (ret)
 		return ret;
-	if (talih_pass2_is_proc_root(proc)) {
-		ret = kern_path(TALIH_PASS2_LK_ENV, 0, &path);
-		pr_info("TALIH_PASS2_DIAG: lk_env boundary PID1 proc=0 lookup=%d\n", ret);
-		if (ret == -ENOENT)
-			return 0;
-		if (!ret) {
-			path_put(&path);
-			ret = -EEXIST;
-		}
-	} else {
-		ret = -EXDEV;
-	}
-	path_put(proc);
+	ret = -EXDEV;
+	if (root->dentry != root->mnt->mnt_root || root->dentry->d_sb->s_magic != profile->magic)
+		goto out_root;
+	ret = kern_path(profile->name, 0, node);
+	pr_info("TALIH_PASS2_DIAG: %s boundary PID1 lookup=%d\n", kbasename(profile->name), ret);
+	if (ret == -ENOENT && !profile->mode)
+		return 0;
+	if (ret)
+		goto out_root;
+	if (profile->mode && node->mnt == root->mnt && node->dentry->d_parent == root->dentry &&
+	    talih_pass2_meta_mode(node, profile->mode))
+		return 0;
+	path_put(node);
+	ret = profile->mode ? -EXDEV : -EEXIST;
+out_root:
+	path_put(root);
 	return ret;
 }
 
-static struct task_struct *talih_pass2_lk_vendor(unsigned long action)
+static struct task_struct *talih_pass2_vendor_task(unsigned long action)
 {
 	static const char domain[] = "u:r:vendor_init:s0";
 	struct task_struct *task;
@@ -3376,7 +3413,7 @@ static int talih_pass2_bind_vendor_init(unsigned long action, struct task_struct
 	struct file *exe;
 	int ret;
 
-	task = talih_pass2_lk_vendor(action);
+	task = talih_pass2_vendor_task(action);
 	if (IS_ERR(task))
 		return PTR_ERR(task);
 	mm = get_task_mm(task);
@@ -3402,86 +3439,118 @@ out_task:
 	return ret;
 }
 
-static int talih_pass2_prepare_lk_env(unsigned long action, u32 line)
+static int talih_pass2_prepare_meta(unsigned long action, u32 line, bool o_path,
+				   const struct talih_pass2_meta_profile *profile)
 {
 	struct task_struct *task;
 	struct mm_struct *mm;
 	int ret;
 
-	if (READ_ONCE(talih_pass2_lk.task) || task_pid_nr(current) != 1)
+	if (READ_ONCE(talih_pass2_meta.task) || task_pid_nr(current) != 1)
 		return -EBUSY;
 	ret = talih_pass2_bind_vendor_init(action, &task, &mm);
 	if (ret)
 		return ret;
-	ret = talih_pass2_pin_lk_proc(&talih_pass2_lk.proc);
+	ret = talih_pass2_pin_meta(profile);
 	if (ret) {
 		mmput(mm);
 		put_task_struct(task);
 		return ret;
 	}
 
-	talih_pass2_lk.mm = mm;
-	talih_pass2_lk.line = line;
-	talih_pass2_lk.missed = false;
-	/* 先装好 mm、proc 和阶段，再向实际查找发布窗口。 */
-	smp_store_release(&talih_pass2_lk.task, task);
+	talih_pass2_meta.mm = mm;
+	talih_pass2_meta.profile = profile;
+	talih_pass2_meta.line = line;
+	talih_pass2_meta.o_path = o_path;
+	talih_pass2_meta.seen = false;
+	/* 先固定身份和父对象，再向实际查找发布窗口。 */
+	smp_store_release(&talih_pass2_meta.task, task);
 	return 0;
 }
 
-bool talih_pass2_lk_env_window(const char *name)
+static const struct talih_pass2_meta_profile *talih_pass2_meta_match(const char *name)
 {
-	/* 与准备阶段的发布配对，窗口可见时其身份约束已就绪。 */
-	return name && smp_load_acquire(&talih_pass2_lk.task) &&
-	       !strcmp(name, TALIH_PASS2_LK_ENV);
+	const struct talih_pass2_meta_profile *profile;
+
+	if (!name)
+		return NULL;
+	/* 等准备阶段发布完整 profile，再匹配当前命令的名字。 */
+	if (!smp_load_acquire(&talih_pass2_meta.task))
+		return NULL;
+	profile = READ_ONCE(talih_pass2_meta.profile);
+	return strcmp(name, profile->name) ? NULL : profile;
 }
 
-int talih_pass2_check_lk_lookup(const char *name, struct path *path, int result, bool o_path)
+bool talih_pass2_meta_window(const char *name)
 {
-	struct path proc;
+	return talih_pass2_meta_match(name) != NULL;
+}
+
+int talih_pass2_check_meta_lookup(const char *name, struct path *path, int result, bool o_path)
+{
+	const struct talih_pass2_meta_profile *profile = talih_pass2_meta_match(name);
+	struct path root;
+	bool bound;
 	int ret;
 
-	if (!talih_pass2_lk_env_window(name))
+	if (!profile)
 		return result;
+	bound = current == READ_ONCE(talih_pass2_meta.task) &&
+		current->mm == talih_pass2_meta.mm && o_path == talih_pass2_meta.o_path;
 	if (!result) {
-		path_put(path);
-		pr_info("TALIH_PASS2_DIAG: lk_env present; refused before open or setattr\n");
-		return -EPERM;
+		if (!profile->mode || !bound || path->dentry != talih_pass2_meta.node.dentry ||
+		    path->mnt->mnt_root != talih_pass2_meta.root.dentry ||
+		    !talih_pass2_meta_mode(path, profile->mode)) {
+			path_put(path);
+			pr_info("TALIH_PASS2_DIAG: %s target refused before open or setattr\n",
+				kbasename(name));
+			return -EPERM;
+		}
+	} else {
+		if (profile->mode || result != -ENOENT || !bound)
+			return result;
+		ret = kern_path(profile->parent, LOOKUP_DIRECTORY, &root);
+		if (ret)
+			return ret == -ENOENT ? -EXDEV : ret;
+		if (root.dentry != root.mnt->mnt_root ||
+		    root.dentry != talih_pass2_meta.root.dentry)
+			ret = -EXDEV;
+		path_put(&root);
+		if (ret)
+			return ret;
 	}
-	if (result != -ENOENT || current != READ_ONCE(talih_pass2_lk.task) ||
-	    current->mm != talih_pass2_lk.mm || o_path != (talih_pass2_lk.line == 48))
-		return result;
-
-	ret = kern_path("/proc", LOOKUP_DIRECTORY, &proc);
-	if (ret)
-		return ret == -ENOENT ? -EXDEV : ret;
-	if (!talih_pass2_is_proc_root(&proc) || proc.dentry != talih_pass2_lk.proc.dentry)
-		ret = -EXDEV;
-	path_put(&proc);
-	if (ret)
-		return ret;
-	/* 原生查找闭合后发布真实缺项回执，供 PID 1 读取。 */
-	smp_store_release(&talih_pass2_lk.missed, true);
-	pr_info("TALIH_PASS2_DIAG: lk_env native miss line=%u pid=%d opath=%d result=%d\n",
-		talih_pass2_lk.line, task_pid_nr(current), o_path, result);
+	/* 只在已绑定任务的实际查找满足分支条件后发布回执。 */
+	smp_store_release(&talih_pass2_meta.seen, true);
+	pr_info("TALIH_PASS2_DIAG: %s native %s line=%u pid=%d opath=%d result=%d\n",
+		kbasename(name), profile->mode ? "target" : "miss", talih_pass2_meta.line,
+		task_pid_nr(current), o_path, result);
 	return result;
 }
 
-static int talih_pass2_finish_lk_env(u32 line, u32 tag)
+static int talih_pass2_finish_meta(u32 line, u32 tag)
 {
-	struct task_struct *task = READ_ONCE(talih_pass2_lk.task);
-	/* 同真正查找回执的发布配对，不以 Result=0 代替内核缺项。 */
-	bool missed = smp_load_acquire(&talih_pass2_lk.missed);
-	int ret = !task || tag || talih_pass2_lk.line != line || !missed ? -EIO : 0;
+	const struct talih_pass2_meta_profile *profile = talih_pass2_meta.profile;
+	/* 与子进程记录的原生查找回执配对。 */
+	bool seen = smp_load_acquire(&talih_pass2_meta.seen);
+	int ret = -EIO;
 
-	/* 失败时保留护栏，直至诊断停车。 */
+	if (line == talih_pass2_meta.line && !tag && seen) {
+		ret = 0;
+		if (profile->mode && !talih_pass2_meta_mode(&talih_pass2_meta.node, profile->mode))
+			ret = -EXDEV;
+	}
+	pr_info("TALIH_PASS2_DIAG: %s %s boundary line=%u seen=%d result=%d\n",
+		kbasename(profile->name), profile->mode ? "mode" : "absence", line, seen, ret);
 	if (!ret) {
-		WRITE_ONCE(talih_pass2_lk.task, NULL);
-		path_put(&talih_pass2_lk.proc);
-		mmput(talih_pass2_lk.mm);
+		struct task_struct *task = READ_ONCE(talih_pass2_meta.task);
+
+		WRITE_ONCE(talih_pass2_meta.task, NULL);
+		if (profile->mode)
+			path_put(&talih_pass2_meta.node);
+		path_put(&talih_pass2_meta.root);
+		mmput(talih_pass2_meta.mm);
 		put_task_struct(task);
 	}
-	pr_info("TALIH_PASS2_DIAG: lk_env absence boundary line=%u missed=%d result=%d\n",
-		line, missed, ret);
 	return ret;
 }
 
@@ -3491,6 +3560,10 @@ static const char *talih_pass2_tail_source(unsigned int i)
 		return TALIH_PASS2_INIT_USB_RC;
 	if (i == TALIH_PASS2_TAIL_SYSTEM_AEE)
 		return TALIH_PASS2_SYSTEM_AEE_RC;
+	if (i == TALIH_PASS2_TAIL_VENDOR_AEE)
+		return TALIH_PASS2_VENDOR_AEE_RC;
+	if (i >= TALIH_PASS2_TAIL_ITEMS_FIRST)
+		return TALIH_PASS2_ITEMS_RC;
 	if (i >= TALIH_PASS2_TAIL_PROJECT_FIRST)
 		return TALIH_PASS2_PROJECT_RC;
 	return talih_pass2_rc_profiles[TALIH_PASS2_VENDOR_HW].path;
@@ -3674,6 +3747,166 @@ out:
 	return ret;
 }
 
+static struct {
+	struct task_struct *task;
+	struct mm_struct *mm;
+	struct path node;
+	int open_result;
+	bool open_active, vetoed, native_error;
+} talih_pass2_vendor_aee;
+
+static int talih_pass2_pin_aee_node(struct path *node)
+{
+	struct path proc, parent;
+	int ret = kern_path("/proc", LOOKUP_DIRECTORY, &proc);
+
+	if (ret)
+		return ret;
+	ret = -EXDEV;
+	if (!talih_pass2_is_proc_root(&proc))
+		goto out_proc;
+	ret = kern_path("/proc/aed", LOOKUP_DIRECTORY, &parent);
+	if (ret)
+		goto out_proc;
+	ret = -EXDEV;
+	if (parent.mnt != proc.mnt || parent.dentry->d_parent != proc.dentry ||
+	    d_inode(parent.dentry)->i_op->create || d_inode(parent.dentry)->i_op->atomic_open)
+		goto out_parent;
+	ret = kern_path(TALIH_PASS2_AEE_NODE, 0, node);
+	if (!ret && (node->mnt != parent.mnt || node->dentry->d_parent != parent.dentry ||
+		     !S_ISREG(d_inode(node->dentry)->i_mode))) {
+		path_put(node);
+		ret = -EXDEV;
+	}
+out_parent:
+	path_put(&parent);
+out_proc:
+	path_put(&proc);
+	return ret;
+}
+
+static int talih_pass2_prepare_vendor_aee(unsigned long action)
+{
+	struct task_struct *task;
+	struct mm_struct *mm;
+	int ret;
+
+	if (READ_ONCE(talih_pass2_vendor_aee.task) || task_pid_nr(current) != 1)
+		return -EBUSY;
+	ret = talih_pass2_bind_vendor_init(action, &task, &mm);
+	if (ret)
+		return ret;
+	ret = talih_pass2_pin_aee_node(&talih_pass2_vendor_aee.node);
+	if (ret) {
+		mmput(mm);
+		put_task_struct(task);
+		return ret;
+	}
+	talih_pass2_vendor_aee.mm = mm;
+	/* 发布任务指针前固定 procfs 目标和原生子进程 mm。 */
+	smp_store_release(&talih_pass2_vendor_aee.task, task);
+	return 0;
+}
+
+static bool talih_pass2_current_aee(void)
+{
+	/* 与准备窗口的发布配对，仅认实际执行原生命令的线程。 */
+	return current == smp_load_acquire(&talih_pass2_vendor_aee.task) &&
+	       current->mm == talih_pass2_vendor_aee.mm;
+}
+
+int talih_pass2_begin_aee_open(const char *name, int flags)
+{
+	unsigned int mask = O_ACCMODE | O_NOFOLLOW | O_PATH | __O_TMPFILE |
+			    O_EXCL | O_APPEND | O_CREAT | O_TRUNC;
+	int result;
+
+	if (!READ_ONCE(talih_pass2_vendor_aee.task) || strcmp(name, TALIH_PASS2_AEE_NODE))
+		return 0;
+	if (!talih_pass2_current_aee() ||
+	    (flags & mask) != (O_WRONLY | O_NOFOLLOW | O_CREAT | O_TRUNC) ||
+	    talih_pass2_vendor_aee.open_active)
+		return -EPERM;
+	result = READ_ONCE(talih_pass2_vendor_aee.open_result);
+	if (result && result != -EINTR)
+		return -EPERM;
+	talih_pass2_vendor_aee.open_active = true;
+	talih_pass2_vendor_aee.vetoed = false;
+	return 0;
+}
+
+int talih_pass2_check_aee_parent(const char *name, const struct path *parent)
+{
+	const struct path *node = &talih_pass2_vendor_aee.node;
+
+	if (!talih_pass2_current_aee() || !talih_pass2_vendor_aee.open_active ||
+	    strcmp(name, TALIH_PASS2_AEE_NODE))
+		return 0;
+	if (parent->dentry != node->dentry->d_parent ||
+	    parent->mnt->mnt_root != node->mnt->mnt_root ||
+	    d_inode(parent->dentry)->i_op->create || d_inode(parent->dentry)->i_op->atomic_open)
+		return -EXDEV;
+	return 0;
+}
+
+int talih_pass2_guard_aee_file(const struct file *file, int result)
+{
+	const struct path *node = &talih_pass2_vendor_aee.node;
+
+	if (!talih_pass2_current_aee() || !talih_pass2_vendor_aee.open_active)
+		return result;
+	if (file->f_path.dentry != node->dentry ||
+	    file->f_path.mnt->mnt_root != node->mnt->mnt_root || !(file->f_mode & FMODE_WRITE))
+		return -EXDEV;
+	if (result)
+		return result;
+	/* 保留原生权限结果；若它允许，在 f_op->open 和截断前主动拒绝。 */
+	talih_pass2_vendor_aee.vetoed = true;
+	return -EPERM;
+}
+
+void talih_pass2_note_aee_open(const char *name, int result)
+{
+	if (!talih_pass2_current_aee() || !talih_pass2_vendor_aee.open_active ||
+	    strcmp(name, TALIH_PASS2_AEE_NODE))
+		return;
+	talih_pass2_vendor_aee.open_active = false;
+	/* 先记录拒绝来源，再发布实际返回给原生 open 的 errno。 */
+	smp_store_release(&talih_pass2_vendor_aee.open_result, result);
+	pr_info("TALIH_PASS2_DIAG: vendor AEE open pid=%d result=%d veto=%d\n",
+		task_pid_nr(current), result, talih_pass2_vendor_aee.vetoed);
+}
+
+static int talih_pass2_finish_vendor_aee(u32 tag)
+{
+	struct path node;
+	/* 原生子进程的 open 完成后才观察来源与失败码。 */
+	int open_result = smp_load_acquire(&talih_pass2_vendor_aee.open_result);
+	bool vetoed = talih_pass2_vendor_aee.vetoed;
+	int ret = -EIO;
+
+	if (tag && talih_pass2_vendor_aee.native_error &&
+	    (open_result == -EPERM || (!vetoed && open_result == -EACCES))) {
+		ret = talih_pass2_pin_aee_node(&node);
+		if (!ret) {
+			if (!path_equal(&node, &talih_pass2_vendor_aee.node))
+				ret = -EXDEV;
+			path_put(&node);
+		}
+	}
+	pr_info("TALIH_PASS2_DIAG: vendor AEE protected boundary open=%d veto=%d result=%d\n",
+		open_result, vetoed, ret);
+	if (!ret) {
+		struct task_struct *task = READ_ONCE(talih_pass2_vendor_aee.task);
+
+		WRITE_ONCE(talih_pass2_vendor_aee.task, NULL);
+		path_put(&talih_pass2_vendor_aee.node);
+		mmput(talih_pass2_vendor_aee.mm);
+		put_task_struct(task);
+	}
+	return ret;
+}
+
 static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd,
 					  unsigned long begin, unsigned long end,
 					  bool subcontext, u16 *id)
@@ -3686,13 +3919,27 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 	int ret;
 
 	if (i >= ARRAY_SIZE(talih_pass2_tail_commands) ||
-	    subcontext != (i && i < TALIH_PASS2_TAIL_SYSTEM_AEE) ||
+	    subcontext != (i && i != TALIH_PASS2_TAIL_SYSTEM_AEE) ||
 	    !talih_pass2_match_rc(&talih_pass2_tail_commands[i], action, cmd, begin, end,
 				 talih_pass2_tail_source(i)))
 		return -ECANCELED;
 	*id = TALIH_PASS2_TAIL_START + i;
 	line = talih_pass2_tail_commands[i].line;
 	target = talih_pass2_tail_commands[i].args[1];
+	if (i == TALIH_PASS2_TAIL_VENDOR_AEE) {
+		ret = talih_pass2_verify_rc(TALIH_PASS2_VENDOR_AEE_RC, 47, 0xa0125db8);
+		return ret ? ret : talih_pass2_prepare_vendor_aee(action);
+	}
+	if (i >= TALIH_PASS2_TAIL_ITEMS_FIRST) {
+		if (line == 2) {
+			ret = talih_pass2_verify_rc(TALIH_PASS2_ITEMS_RC, 89, 0x04079b55);
+			if (ret)
+				return ret;
+		}
+		return talih_pass2_prepare_meta(action, line, line != 3,
+					      line == 4 ? &talih_pass2_cmdline_meta :
+					      &talih_pass2_items_meta);
+	}
 	if (line >= 33 && line <= 36) {
 		ret = talih_pass2_check_stune_root();
 		if (ret)
@@ -3722,7 +3969,7 @@ static int talih_pass2_prepare_init_tail(unsigned long action, unsigned long cmd
 		return talih_pass2_check_init_child("/mnt/cd-rom", "/mnt", TMPFS_MAGIC, 0);
 	case 47:
 	case 48:
-		return talih_pass2_prepare_lk_env(action, line);
+		return talih_pass2_prepare_meta(action, line, line == 48, &talih_pass2_lk_meta);
 	case 51:
 	case 52:
 		return talih_pass2_check_init_child(target, "/proc/sys/net/core",
@@ -4267,8 +4514,8 @@ static void talih_pass2_followup_return(u32 tag)
 		rc_line = talih_pass2_tail_commands[i].line;
 		pr_info("TALIH_PASS2_DIAG: init tail returned file=%s line=%u result=%u\n",
 			kbasename(talih_pass2_tail_source(i)), rc_line, tag);
-		if (rc_line == 47 || rc_line == 48) {
-			int ret = talih_pass2_finish_lk_env(rc_line, tag);
+		if (rc_line == 47 || rc_line == 48 || i >= TALIH_PASS2_TAIL_ITEMS_FIRST) {
+			int ret = talih_pass2_finish_meta(rc_line, tag);
 
 			if (ret)
 				talih_pass2_stop_service(ret);
@@ -4299,6 +4546,13 @@ static void talih_pass2_followup_return(u32 tag)
 				filter, ret);
 			if (ret)
 				talih_pass2_stop_service(ret);
+		}
+		if (i == TALIH_PASS2_TAIL_VENDOR_AEE) {
+			int ret = talih_pass2_finish_vendor_aee(tag);
+
+			if (ret)
+				talih_pass2_stop_service(ret);
+			accepted_error = true;
 		}
 		if (!tag && rc_line == 36) {
 			int ret = talih_pass2_verify_stune_io();
@@ -4422,6 +4676,7 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 	talih_pass2_followup_tag = talih_pass2_action_tag();
 	talih_pass2_sdcard_eexist = false;
 	talih_pass2_usbotg.native_erofs = false;
+	talih_pass2_vendor_aee.native_error = false;
 	if (talih_pass2_followup_tag) {
 		if (line == 552 || line == 559 || (line >= 562 && line <= 564)) {
 			talih_pass2_note_native_error("start", line, 0, NULL);
@@ -4439,6 +4694,11 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 					talih_pass2_note_native_error("init tail", rc_line, EROFS,
 								      "mkdir() failed on "
 								      TALIH_PASS2_USBOTG_PATH);
+			else if (i == TALIH_PASS2_TAIL_VENDOR_AEE)
+				talih_pass2_vendor_aee.native_error = talih_pass2_note_native_error(
+					"init tail", rc_line, 0,
+					"Unable to write to file '" TALIH_PASS2_AEE_NODE
+					"': open() failed");
 			else
 				talih_pass2_note_native_error("init tail", rc_line, 0, NULL);
 		}

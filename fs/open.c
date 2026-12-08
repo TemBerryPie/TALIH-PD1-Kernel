@@ -782,6 +782,7 @@ static int do_dentry_open(struct file *f,
 	}
 
 	error = security_file_open(f, cred);
+	error = talih_pass2_guard_aee_file(f, error);
 	if (error)
 		goto cleanup_all;
 
