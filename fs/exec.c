@@ -5616,8 +5616,18 @@ static struct kernfs_node *talih_pass2_late_miui_memcg_child;
 static const char *talih_pass2_late_miui_mkdir_leaf;
 static bool talih_pass2_late_miui_mkdir_active;
 static int talih_pass2_late_miui_mkdir_result;
-static int talih_pass2_late_miui_owner_result;
-static bool talih_pass2_late_miui_owner_seen;
+
+enum {
+	TALIH_PASS2_MIUI_MKDIR_OWNER,
+	TALIH_PASS2_MIUI_MKDIR_MODE,
+	TALIH_PASS2_MIUI_MKDIR_ATTRS,
+};
+
+static struct {
+	unsigned int entered;
+	int result[TALIH_PASS2_MIUI_MKDIR_ATTRS];
+	int error;
+} talih_pass2_late_miui_mkdir_attrs;
 
 static struct {
 	struct path path;
@@ -5708,8 +5718,10 @@ static int talih_pass2_prepare_late_miui_mkdir(const char *name)
 			goto bad_root;
 	}
 	talih_pass2_late_miui_mkdir_leaf = kbasename(name);
-	talih_pass2_late_miui_owner_seen = false;
-	talih_pass2_late_miui_owner_result = -EINPROGRESS;
+	talih_pass2_late_miui_mkdir_attrs.entered = 0;
+	talih_pass2_late_miui_mkdir_attrs.result[TALIH_PASS2_MIUI_MKDIR_OWNER] = -EINPROGRESS;
+	talih_pass2_late_miui_mkdir_attrs.result[TALIH_PASS2_MIUI_MKDIR_MODE] = -EINPROGRESS;
+	talih_pass2_late_miui_mkdir_attrs.error = 0;
 	WRITE_ONCE(talih_pass2_late_miui_mkdir_result, -EINPROGRESS);
 	/* 在运行这一条原生 mkdir 以前固定它的父目录。 */
 	smp_store_release(&talih_pass2_late_miui_mkdir_active, true);
@@ -5730,19 +5742,25 @@ static int talih_pass2_finish_late_miui_mkdir(const char *name, u32 tag)
 	struct path path;
 	struct inode *inode;
 	int ret = READ_ONCE(talih_pass2_late_miui_mkdir_result);
-	int owner = talih_pass2_late_miui_owner_result;
+	unsigned int entered = talih_pass2_late_miui_mkdir_attrs.entered;
+	int owner = talih_pass2_late_miui_mkdir_attrs.result[TALIH_PASS2_MIUI_MKDIR_OWNER];
+	int mode_result = talih_pass2_late_miui_mkdir_attrs.result[TALIH_PASS2_MIUI_MKDIR_MODE];
+	int error = talih_pass2_late_miui_mkdir_attrs.error;
 
 	if (!root->dentry)
 		return -EIO;
 	WRITE_ONCE(talih_pass2_late_miui_mkdir_active, false);
-	pr_info("TALIH_PASS2_DIAG: late MIUI %s mkdir=%d tag=%u owner_seen=%d owner=%d\n",
-		leaf, ret, tag, talih_pass2_late_miui_owner_seen, owner);
-	if (ret == -EINPROGRESS)
-		ret = -EIO;
-	if (!ret && talih_pass2_late_miui_owner_seen && owner)
-		ret = owner == -EINPROGRESS ? -EIO : owner;
-	if (!ret && (tag || !talih_pass2_late_miui_memcg_child))
-		ret = -EIO;
+	pr_info("TALIH_PASS2_DIAG: late MIUI %s mkdir=%d tag=%u\n", leaf, ret, tag);
+	pr_info("TALIH_PASS2_DIAG: late MIUI %s mkdir attrs entered=%u owner=%d mode=%d error=%d\n",
+		leaf, entered, owner, mode_result, error);
+	if (ret == -EINPROGRESS || !ret) {
+		if (error)
+			ret = error;
+		else if (ret || tag || !talih_pass2_late_miui_memcg_child ||
+			 (entered && (entered != TALIH_PASS2_MIUI_MKDIR_ATTRS ||
+				      owner || mode_result)))
+			ret = -EIO;
+	}
 	if (!ret) {
 		ret = talih_pass2_camera_path(name, S_IFDIR, false, -1, 0, &path);
 		if (!ret) {
@@ -5818,6 +5836,46 @@ static bool talih_pass2_late_miui_system_owner(const struct iattr *attr)
 	return uid_eq(attr->ia_uid, KUIDT_INIT(1000)) && gid_eq(attr->ia_gid, KGIDT_INIT(1000));
 }
 
+static int talih_pass2_guard_late_miui_mkdir_attr(const struct vfsmount *mnt,
+						 struct dentry *dentry,
+						 const struct iattr *attr, int result)
+{
+	unsigned int step = talih_pass2_late_miui_mkdir_attrs.entered;
+	unsigned int valid = attr->ia_valid;
+	int ret = result ?: talih_pass2_late_miui_mkdir_attrs.error;
+
+	/* EEXIST 不能授权给原有目录补 chown 或 chmod。 */
+	if (!ret && !talih_pass2_late_miui_new_dir(mnt, dentry))
+		ret = -EXDEV;
+	if (!ret) {
+		switch (step) {
+		case TALIH_PASS2_MIUI_MKDIR_OWNER:
+			if (valid != (ATTR_CTIME | ATTR_UID | ATTR_GID) ||
+			    !talih_pass2_late_miui_system_owner(attr))
+				ret = -EXDEV;
+			break;
+		case TALIH_PASS2_MIUI_MKDIR_MODE:
+			if (talih_pass2_late_miui_mkdir_attrs.result[TALIH_PASS2_MIUI_MKDIR_OWNER])
+				ret = -EIO;
+			else if (valid != (ATTR_CTIME | ATTR_MODE) ||
+				 attr->ia_mode != (S_IFDIR | 0750))
+				ret = -EXDEV;
+			break;
+		default:
+			ret = -EALREADY;
+			break;
+		}
+	}
+	if (!ret) {
+		talih_pass2_late_miui_mkdir_attrs.entered++;
+	} else if (!talih_pass2_late_miui_mkdir_attrs.error) {
+		talih_pass2_late_miui_mkdir_attrs.error = ret;
+		pr_info("TALIH_PASS2_DIAG: late MIUI mkdir attr rejected step=%u valid=%#x mode=%#o raw=%d result=%d\n",
+			step, valid, valid & ATTR_MODE ? attr->ia_mode : 0, result, ret);
+	}
+	return ret;
+}
+
 int talih_pass2_guard_late_miui_attr(const struct vfsmount *mnt, struct dentry *dentry,
 				    const struct iattr *attr, int result)
 {
@@ -5825,19 +5883,8 @@ int talih_pass2_guard_late_miui_attr(const struct vfsmount *mnt, struct dentry *
 	unsigned int valid = attr->ia_valid;
 	bool request;
 
-	if (talih_pass2_late_miui_mkdir_scope()) {
-		/* EEXIST 不得触发对原有目录的所有权补写。 */
-		if (!result && talih_pass2_late_miui_owner_seen)
-			result = -EALREADY;
-		if (!result && (!talih_pass2_late_miui_new_dir(mnt, dentry) ||
-				valid != owner_valid || !talih_pass2_late_miui_system_owner(attr)))
-			result = -EXDEV;
-		talih_pass2_late_miui_owner_seen = true;
-		if (result && (talih_pass2_late_miui_owner_result == -EINPROGRESS ||
-			       !talih_pass2_late_miui_owner_result))
-			talih_pass2_late_miui_owner_result = result;
-		return result;
-	}
+	if (talih_pass2_late_miui_mkdir_scope())
+		return talih_pass2_guard_late_miui_mkdir_attr(mnt, dentry, attr, result);
 	if (!talih_pass2_late_miui_attr_scope())
 		return result;
 	if (talih_pass2_late_miui_attr.entered) {
@@ -5864,10 +5911,15 @@ int talih_pass2_guard_late_miui_attr(const struct vfsmount *mnt, struct dentry *
 void talih_pass2_note_late_miui_attr(const struct vfsmount *mnt, struct dentry *dentry, int result)
 {
 	if (talih_pass2_late_miui_mkdir_scope()) {
-		if (talih_pass2_late_miui_owner_seen &&
-		    talih_pass2_late_miui_owner_result == -EINPROGRESS &&
-		    talih_pass2_late_miui_new_dir(mnt, dentry))
-			talih_pass2_late_miui_owner_result = result;
+		unsigned int entered = talih_pass2_late_miui_mkdir_attrs.entered;
+
+		if (entered && entered <= TALIH_PASS2_MIUI_MKDIR_ATTRS &&
+		    talih_pass2_late_miui_new_dir(mnt, dentry) &&
+		    talih_pass2_late_miui_mkdir_attrs.result[entered - 1] == -EINPROGRESS) {
+			talih_pass2_late_miui_mkdir_attrs.result[entered - 1] = result;
+			if (result && !talih_pass2_late_miui_mkdir_attrs.error)
+				talih_pass2_late_miui_mkdir_attrs.error = result;
+		}
 		return;
 	}
 	if (talih_pass2_late_miui_attr_scope() && talih_pass2_late_miui_attr.entered &&
