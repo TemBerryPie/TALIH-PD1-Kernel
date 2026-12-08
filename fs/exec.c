@@ -2077,6 +2077,8 @@ static u16 talih_pass2_phase_last, talih_pass2_import_last[ARRAY_SIZE(talih_pass
 static unsigned long talih_pass2_import_verified;
 static unsigned int talih_pass2_builtin_index;
 static struct callback_head talih_pass2_shutdown_work, talih_pass2_core_reap_work;
+static unsigned long talih_pass2_reap_service, talih_pass2_reap_info;
+static bool talih_pass2_reap_from_wait;
 static atomic_t talih_pass2_shutdown_requested = ATOMIC_INIT(0);
 static struct callback_head talih_pass2_branch_work, talih_pass2_queue_work;
 static unsigned long talih_pass2_queue_manager, talih_pass2_queue_first;
@@ -2108,7 +2110,7 @@ static const struct talih_pass2_bssl_image {
 
 static struct talih_pass2_bssl_state {
 	struct task_struct *task;
-	bool enabled, committed, reaped;
+	bool enabled, committed, reap_allowed, reaped;
 	int status;
 } talih_pass2_bssl_state[ARRAY_SIZE(talih_pass2_bssl_images)];
 
@@ -4366,7 +4368,8 @@ static int talih_pass2_finish_bssl(unsigned int i)
 	struct talih_pass2_bssl_state *state = &talih_pass2_bssl_state[i];
 	struct task_struct *task;
 
-	if (!READ_ONCE(state->committed) || !READ_ONCE(state->reaped) || READ_ONCE(state->status))
+	if (!READ_ONCE(state->committed) || !READ_ONCE(state->reaped) || READ_ONCE(state->status) ||
+	    (i >= TALIH_PASS2_BSSL_SYSTEM_FIRST && !state->reap_allowed))
 		return -ECHILD;
 	WRITE_ONCE(state->enabled, false);
 	task = xchg(&state->task, NULL);
@@ -5062,8 +5065,55 @@ static int talih_pass2_shutdown_hit(struct uprobe_consumer *self, struct pt_regs
 	return 0;
 }
 
+static bool talih_pass2_allow_system_bssl_reap(void)
+{
+	unsigned int pending = talih_pass2_bssl_pending;
+	unsigned long service = talih_pass2_reap_service;
+	const struct talih_pass2_bssl_image *image;
+	struct talih_pass2_bssl_state *state;
+	struct task_struct *task;
+	siginfo_t info;
+	u32 flags;
+	pid_t pid;
+	bool child;
+
+	if (!talih_pass2_reap_from_wait || pending <= TALIH_PASS2_BSSL_SYSTEM_FIRST ||
+	    pending > ARRAY_SIZE(talih_pass2_bssl_images))
+		return false;
+	image = &talih_pass2_bssl_images[pending - 1];
+	state = &talih_pass2_bssl_state[pending - 1];
+	task = READ_ONCE(state->task);
+	if (!task || !READ_ONCE(state->committed) || READ_ONCE(state->reaped) ||
+	    state->reap_allowed || READ_ONCE(task->exit_state) != EXIT_ZOMBIE)
+		return false;
+	rcu_read_lock();
+	child = rcu_dereference(task->real_parent) == current;
+	rcu_read_unlock();
+	if (!child || !service || service > TASK_SIZE - 0x38 ||
+	    !talih_pass2_read_user(talih_pass2_reap_info, &info, sizeof(info)) ||
+	    !talih_pass2_read_user(service + 0x30, &flags, sizeof(flags)) ||
+	    !talih_pass2_read_user(service + 0x34, &pid, sizeof(pid)))
+		return false;
+	if (pid <= 1 || pid != task_pid_vnr(task) || pid != info.si_pid ||
+	    !talih_pass2_match_string(service, kbasename(image->path)))
+		return false;
+	/* 实装 flags：ONESHOT|RUNNING|EXEC，不能处于重启或临时服务态。 */
+	if ((flags & 0x150e) != 0x406 || info.si_signo != SIGCHLD ||
+	    info.si_code != CLD_EXITED || info.si_status) {
+		pr_info("TALIH_PASS2_DIAG: system boringssl Reap refused pid=%d flags=%#x code=%d status=%d\n",
+			pid, flags, info.si_code, info.si_status);
+		return false;
+	}
+	state->reap_allowed = true;
+	pr_info("TALIH_PASS2_DIAG: system boringssl native Reap path=%s pid=%d status=0\n",
+		image->path, pid);
+	return true;
+}
+
 static void talih_pass2_block_core_reap(struct callback_head *work)
 {
+	if (talih_pass2_allow_system_bssl_reap())
+		return;
 	pr_emerg("TALIH_PASS2_DIAG: native service reap blocked before onrestart\n");
 	talih_pass2_stop_service(-ECHILD);
 }
@@ -5076,8 +5126,14 @@ static int talih_pass2_core_reap_hit(struct uprobe_consumer *self, struct pt_reg
 	    talih_pass2_followup_phase != TALIH_PASS2_MANAGER_INIT)
 		return 0;
 	probe = container_of(self, struct talih_pass2_probe, consumer);
-	if (task_pid_nr(current) != 1 || instruction_pointer(regs) != probe->pc ||
-	    task_work_add(current, &talih_pass2_core_reap_work, true))
+	if (task_pid_nr(current) != 1 || instruction_pointer(regs) != probe->pc)
+		panic("TALIH_PASS2_DIAG: unexpected native service reap probe hit");
+	/* ReapAnyOutstandingChildren 的真实 BL，siginfo 位于调用者 SP+0x60。 */
+	talih_pass2_reap_service = untagged_addr(regs->regs[0]);
+	talih_pass2_reap_info = untagged_addr(regs->regs[1]);
+	talih_pass2_reap_from_wait = regs->regs[30] == talih_pass2_init_bias + 0x1961c8 &&
+				     talih_pass2_reap_info == untagged_addr(regs->sp) + 0x60;
+	if (task_work_add(current, &talih_pass2_core_reap_work, true))
 		panic("TALIH_PASS2_DIAG: unexpected native service reap probe hit");
 	return 0;
 }
