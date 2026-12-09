@@ -1999,6 +1999,11 @@ static const struct talih_pass2_rc_command talih_pass2_init_end_commands[] = {
 
 #define TALIH_PASS2_PROPERTY_TRIGGERS 0x8600U
 #define TALIH_PASS2_EARLY_FS_BOOTPROF 0x8601U
+#define TALIH_PASS2_VOLD_LOOKUP 0x8602U
+#define TALIH_PASS2_VOLD_RC "/system/etc/init/vold.rc"
+#define TALIH_PASS2_DO_START_FN 0x108730UL
+#define TALIH_PASS2_VOLD_PRECALL 0x10885cUL
+#define TALIH_PASS2_SERVICE_START 0x114540UL
 #define TALIH_PASS2_PROPERTY_TRIGGERS_FN 0x153220UL
 #define TALIH_PASS2_ENABLE_TRIGGER_QUEUED 0x1532b0UL
 #define TALIH_PASS2_ALL_PROPERTIES_QUEUED 0x1532fcUL
@@ -6380,16 +6385,43 @@ static bool talih_pass2_read_property_enabled(u8 *enabled)
 				    enabled, sizeof(*enabled));
 }
 
-static bool talih_pass2_property_triggers_functor(unsigned long addr)
+static bool talih_pass2_init_functor(unsigned long addr, unsigned long target)
 {
 	unsigned long bias = talih_pass2_init_bias;
 	unsigned long functor[2], invoke;
 
 	return talih_pass2_read_user(addr, functor, sizeof(functor)) &&
 		functor[0] == bias + TALIH_PASS2_CGROUP_VTABLE &&
-		functor[1] == bias + TALIH_PASS2_PROPERTY_TRIGGERS_FN &&
+		functor[1] == bias + target &&
 		talih_pass2_read_user(functor[0] + 0x30, &invoke, sizeof(invoke)) &&
 		invoke == bias + TALIH_PASS2_CGROUP_THUNK;
+}
+
+static int talih_pass2_prepare_vold_lookup(void)
+{
+	static const char * const names[] = { "/data", "/storage", "/metadata" };
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(names); i++) {
+		struct path path;
+		struct super_block *sb;
+		bool ro;
+
+		ret = kern_path(names[i], LOOKUP_DIRECTORY, &path);
+		if (ret)
+			return ret;
+		sb = path.dentry->d_sb;
+		if (i < 2)
+			ro = talih_pass2_ro_erofs(&path);
+		else
+			ro = path.dentry == path.mnt->mnt_root && sb->s_magic == EXT4_SUPER_MAGIC &&
+				sb_rdonly(sb) && __mnt_is_readonly(path.mnt);
+		path_put(&path);
+		if (!ro)
+			return -EXDEV;
+	}
+	return talih_pass2_verify_rc(TALIH_PASS2_VOLD_RC, 377, 0xa93b95ee);
 }
 
 static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd,
@@ -6400,8 +6432,10 @@ static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd
 		681, { "write", TALIH_PASS2_BOOTPROF_NODE, "INIT:early-fs" },
 	};
 	static const struct talih_pass2_rc_command vold = { 684, { "start", "vold" } };
+	const struct talih_pass2_rc_command *entry;
+	unsigned int slot = talih_pass2_post_late_next == 2;
 	unsigned long bias = talih_pass2_init_bias;
-	unsigned long vec[2], first, limit, original[5], original_begin, original_end;
+	unsigned long vec[2], first, limit, source, original[5], original_begin, original_end;
 	const char *reason = "subcontext";
 	u32 original_line;
 	u8 enabled = 0xff;
@@ -6409,13 +6443,10 @@ static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd
 
 	if (subcontext)
 		goto reject;
-	if (talih_pass2_post_late_next >= 2) {
-		if (talih_pass2_match_rc(&vold, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
-			pr_info("TALIH_PASS2_DIAG: early-fs L684 start vold remains blocked\n");
+	if (talih_pass2_post_late_next > 2)
 		return -ECANCELED;
-	}
 	reason = "native queue head";
-	if (talih_pass2_queue_step != talih_pass2_next_action ||
+	if (talih_pass2_queue_step + slot != talih_pass2_next_action ||
 	    untagged_addr(talih_pass2_queue_first) != action ||
 	    untagged_addr(talih_pass2_queue_manager) != bias + TALIH_PASS2_ACTION_MANAGER)
 		goto reject;
@@ -6424,16 +6455,17 @@ static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd
 		goto reject;
 	first = untagged_addr(vec[0]);
 	limit = untagged_addr(vec[1]);
-	if (!first || first > TASK_SIZE - 0x60 || limit > TASK_SIZE || limit < first + 0x60 ||
-	    first != untagged_addr(talih_pass2_original_command))
+	source = first + slot * 0x60;
+	if (!first || first > TASK_SIZE - (slot + 1) * 0x60 || limit > TASK_SIZE ||
+	    limit < source + 0x60 || source != untagged_addr(talih_pass2_original_command))
 		goto reject;
 	/* 0xe8670 从 vector 选出 x23，0xe87a4 传给执行器的是栈上副本。 */
 	reason = "stack Command copy";
-	if (cmd == first || cmd != untagged_addr(talih_pass2_action_sp))
+	if (cmd == source || cmd != untagged_addr(talih_pass2_action_sp))
 		goto reject;
 	reason = "original Command arguments";
-	if (!talih_pass2_read_user(first + 0x20, original, sizeof(original)) || !original[0] ||
-	    !talih_pass2_read_user(first + 0x50, &original_line, sizeof(original_line)) ||
+	if (!talih_pass2_read_user(source + 0x20, original, sizeof(original)) || !original[0] ||
+	    !talih_pass2_read_user(source + 0x50, &original_line, sizeof(original_line)) ||
 	    original_line != line)
 		goto reject;
 	original_begin = untagged_addr(original[3]);
@@ -6446,13 +6478,27 @@ static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd
 		goto reject;
 	}
 	if (talih_pass2_post_late_next) {
-		reason = "main early-fs L681 or its copy";
-		if (!talih_pass2_match_rc(&bootprof, action, first, original_begin, original_end,
+		entry = slot ? &vold : &bootprof;
+		reason = slot ? "main early-fs L684 or its copy" : "main early-fs L681 or its copy";
+		if (!talih_pass2_match_rc(entry, action, source, original_begin, original_end,
 					 TALIH_PASS2_MAIN_RC) ||
-		    !talih_pass2_match_rc(&bootprof, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
+		    !talih_pass2_match_rc(entry, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
 			goto reject;
-		*id = TALIH_PASS2_EARLY_FS_BOOTPROF;
-		return talih_pass2_prepare_early_fs_bootprof();
+		if (!slot) {
+			*id = TALIH_PASS2_EARLY_FS_BOOTPROF;
+			return talih_pass2_prepare_early_fs_bootprof();
+		}
+		reason = "vold do_start closure";
+		if (!talih_pass2_init_functor(original[0], TALIH_PASS2_DO_START_FN) ||
+		    !talih_pass2_init_functor(command[0], TALIH_PASS2_DO_START_FN))
+			goto reject;
+		reason = "vold lookup prerequisites";
+		ret = talih_pass2_prepare_vold_lookup();
+		if (ret)
+			goto reject;
+		*id = TALIH_PASS2_VOLD_LOOKUP;
+		pr_info("TALIH_PASS2_DIAG: early-fs L684 vold lookup only admitted\n");
+		return 0;
 	}
 	reason = "builtin source, line or vector shape";
 	if (line || limit - first != 0x60 ||
@@ -6464,10 +6510,10 @@ static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd
 	    !talih_pass2_match_string(begin, "queue_property_triggers"))
 		goto reject;
 	reason = "original builtin closure";
-	if (!talih_pass2_property_triggers_functor(original[0]))
+	if (!talih_pass2_init_functor(original[0], TALIH_PASS2_PROPERTY_TRIGGERS_FN))
 		goto reject;
 	reason = "copied builtin closure";
-	if (!talih_pass2_property_triggers_functor(command[0]))
+	if (!talih_pass2_init_functor(command[0], TALIH_PASS2_PROPERTY_TRIGGERS_FN))
 		goto reject;
 	talih_pass2_property_queue_reply = 0;
 	*id = TALIH_PASS2_PROPERTY_TRIGGERS;
@@ -7082,6 +7128,11 @@ static void talih_pass2_followup_return(u32 tag)
 	int bssl = talih_pass2_bssl_index(line);
 	bool accepted_error = false;
 
+	if (line == TALIH_PASS2_VOLD_LOOKUP) {
+		pr_info("TALIH_PASS2_DIAG: early-fs L684 vold lookup returned without call boundary tag=%u\n",
+			tag);
+		talih_pass2_stop_service(-EIO);
+	}
 	if (line == TALIH_PASS2_PROPERTY_TRIGGERS || line == TALIH_PASS2_EARLY_FS_BOOTPROF) {
 		talih_pass2_finish_post_late(line, tag);
 		talih_pass2_followup_line = 0;
@@ -7419,6 +7470,8 @@ static void talih_pass2_capture_followup_result(struct callback_head *work)
 				talih_pass2_match_late_bootprof_error(681);
 		} else if (line == TALIH_PASS2_PROPERTY_TRIGGERS) {
 			talih_pass2_note_native_error("queue_property_triggers", 0, 0, NULL);
+		} else if (line == TALIH_PASS2_VOLD_LOOKUP) {
+			talih_pass2_note_native_error("vold lookup", 684, 0, NULL);
 		} else if (line >= TALIH_PASS2_LATE_START) {
 			unsigned int i = line - TALIH_PASS2_LATE_START;
 			const struct talih_pass2_rc_command *entry;
@@ -7836,6 +7889,70 @@ static int talih_pass2_core_reap_hit(struct uprobe_consumer *self, struct pt_reg
 	return 0;
 }
 
+static struct callback_head talih_pass2_vold_lookup_work;
+static unsigned long talih_pass2_vold_lookup_service;
+static bool talih_pass2_vold_precall;
+
+static void talih_pass2_report_vold_lookup(struct callback_head *work)
+{
+	static const char * const argv[] = {
+		"/system/bin/vold",
+		"--blkid_context=u:r:blkid:s0",
+		"--blkid_untrusted_context=u:r:blkid_untrusted:s0",
+		"--fsck_context=u:r:fsck:s0",
+		"--fsck_untrusted_context=u:r:fsck_untrusted:s0",
+	};
+	unsigned long service = talih_pass2_vold_lookup_service;
+	unsigned long span[2], begin, end;
+	bool found = false, fields = false;
+	unsigned int i = 0;
+	u32 flags = 0;
+	pid_t pid = -1;
+	int ret = -EPROTO;
+
+	if (!talih_pass2_vold_precall || !service || service > TASK_SIZE - 0x2f0)
+		goto stop;
+	found = talih_pass2_match_string(service, "vold");
+	if (!found || !talih_pass2_read_user(service + 0x30, &flags, sizeof(flags)) ||
+	    !talih_pass2_read_user(service + 0x34, &pid, sizeof(pid)) ||
+	    !talih_pass2_read_user(service + 0x2e0, span, sizeof(span)))
+		goto stop;
+	fields = true;
+	begin = untagged_addr(span[0]);
+	end = untagged_addr(span[1]);
+	if (!begin || end > TASK_SIZE || end < begin || end - begin != ARRAY_SIZE(argv) * 24)
+		goto stop;
+	for (; i < ARRAY_SIZE(argv); i++) {
+		if (!talih_pass2_match_string(begin + i * 24, argv[i]))
+			goto stop;
+	}
+	if (!pid)
+		ret = -ECANCELED;
+stop:
+	pr_info("TALIH_PASS2_DIAG: early-fs L684 vold lookup precall=%d name=%d argv=%u fields=%d pid=%d flags=%#x\n",
+		talih_pass2_vold_precall, found, i, fields, pid, flags);
+	pr_info("TALIH_PASS2_DIAG: early-fs L684 Service::Start body blocked boundary=%d\n", ret);
+	talih_pass2_stop_service(ret);
+}
+
+static int talih_pass2_vold_lookup_hit(struct uprobe_consumer *self, struct pt_regs *regs)
+{
+	struct talih_pass2_probe *probe = container_of(self, struct talih_pass2_probe, consumer);
+
+	if (current->mm != READ_ONCE(talih_pass2_second_mm) ||
+	    READ_ONCE(talih_pass2_followup_line) != TALIH_PASS2_VOLD_LOOKUP)
+		return 0;
+	/* 查找后、调用前取证；Start 入口仅作保底。 */
+	talih_pass2_vold_precall = probe->offset == TALIH_PASS2_VOLD_PRECALL &&
+		instruction_pointer(regs) == probe->pc && task_pid_nr(current) == 1 &&
+		READ_ONCE(talih_pass2_action_active) && regs->regs[0] == regs->regs[22] &&
+		untagged_addr(regs->regs[8]) == untagged_addr(regs->regs[29]) - 0x40;
+	talih_pass2_vold_lookup_service = untagged_addr(regs->regs[0]);
+	if (task_work_add(current, &talih_pass2_vold_lookup_work, true))
+		panic("TALIH_PASS2_DIAG: cannot park before vold Service::Start");
+	return 0;
+}
+
 static bool talih_pass2_second_filter(struct uprobe_consumer *self,
 				       enum uprobe_filter_ctx ctx,
 				       struct mm_struct *mm)
@@ -7967,6 +8084,20 @@ static struct talih_pass2_probe talih_pass2_action_probes[] = {
 		.insn = 0xf9401ff4U,
 		.consumer = {
 			.handler = talih_pass2_action_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_VOLD_PRECALL,
+		.insn = 0xf81e03bfU,
+		.consumer = {
+			.handler = talih_pass2_vold_lookup_hit,
+			.filter = talih_pass2_second_filter,
+		},
+	}, {
+		.offset = TALIH_PASS2_SERVICE_START,
+		.insn = 0xa9ba7bfdU,
+		.consumer = {
+			.handler = talih_pass2_vold_lookup_hit,
 			.filter = talih_pass2_second_filter,
 		},
 	}, {
@@ -9201,6 +9332,7 @@ static int talih_pass2_arm_second_stage(struct file *file)
 	init_task_work(&talih_pass2_queue_work, talih_pass2_report_action_queue);
 	init_task_work(&talih_pass2_shutdown_work, talih_pass2_block_native_shutdown);
 	init_task_work(&talih_pass2_core_reap_work, talih_pass2_block_core_reap);
+	init_task_work(&talih_pass2_vold_lookup_work, talih_pass2_report_vold_lookup);
 	WRITE_ONCE(talih_pass2_second_mm, mm);
 	for (i = 0; i < ARRAY_SIZE(talih_pass2_action_probes); i++) {
 		struct talih_pass2_probe *probe = &talih_pass2_action_probes[i];
