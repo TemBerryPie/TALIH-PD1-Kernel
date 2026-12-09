@@ -6526,6 +6526,21 @@ reject:
 	return ret;
 }
 
+static atomic_t talih_pass2_vold_hit_claimed = ATOMIC_INIT(0);
+static atomic_t talih_pass2_vold_unbound = ATOMIC_INIT(0);
+static atomic_t talih_pass2_vold_stop_claimed = ATOMIC_INIT(0);
+
+static void talih_pass2_claim_vold_stop(void)
+{
+	if (!atomic_xchg(&talih_pass2_vold_stop_claimed, 1))
+		return;
+	/* 另一命中正在停车，本任务不得返回用户态。 */
+	for (;;) {
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		schedule();
+	}
+}
+
 static void talih_pass2_finish_post_late(unsigned int line, u32 tag)
 {
 	int ret = -EIO;
@@ -7129,6 +7144,7 @@ static void talih_pass2_followup_return(u32 tag)
 	bool accepted_error = false;
 
 	if (line == TALIH_PASS2_VOLD_LOOKUP) {
+		talih_pass2_claim_vold_stop();
 		pr_info("TALIH_PASS2_DIAG: early-fs L684 vold lookup returned without call boundary tag=%u\n",
 			tag);
 		talih_pass2_stop_service(-EIO);
@@ -7910,7 +7926,9 @@ static void talih_pass2_report_vold_lookup(struct callback_head *work)
 	pid_t pid = -1;
 	int ret = -EPROTO;
 
-	if (!talih_pass2_vold_precall || !service || service > TASK_SIZE - 0x2f0)
+	talih_pass2_claim_vold_stop();
+	if (!talih_pass2_vold_precall || !service || service > TASK_SIZE - 0x2f0 ||
+	    atomic_read(&talih_pass2_vold_unbound))
 		goto stop;
 	found = talih_pass2_match_string(service, "vold");
 	if (!found || !talih_pass2_read_user(service + 0x30, &flags, sizeof(flags)) ||
@@ -7926,13 +7944,37 @@ static void talih_pass2_report_vold_lookup(struct callback_head *work)
 		if (!talih_pass2_match_string(begin + i * 24, argv[i]))
 			goto stop;
 	}
-	if (!pid)
+	if (!pid && !atomic_read(&talih_pass2_vold_unbound))
 		ret = -ECANCELED;
 stop:
 	pr_info("TALIH_PASS2_DIAG: early-fs L684 vold lookup precall=%d name=%d argv=%u fields=%d pid=%d flags=%#x\n",
 		talih_pass2_vold_precall, found, i, fields, pid, flags);
 	pr_info("TALIH_PASS2_DIAG: early-fs L684 Service::Start body blocked boundary=%d\n", ret);
 	talih_pass2_stop_service(ret);
+}
+
+static void talih_pass2_stop_unbound_vold(struct callback_head *work)
+{
+	kfree(work);
+	talih_pass2_claim_vold_stop();
+	pr_emerg("TALIH_PASS2_DIAG: early-fs L684 unbound vold probe; stopping before Start\n");
+	talih_pass2_stop_service(-EPROTO);
+}
+
+static void talih_pass2_defer_unbound_vold(void)
+{
+	struct callback_head *work;
+
+	atomic_set(&talih_pass2_vold_unbound, 1);
+	/* 异常命中不得复用或覆盖 PID1 的回执回调。 */
+	work = kmalloc(sizeof(*work), GFP_ATOMIC);
+	if (work) {
+		init_task_work(work, talih_pass2_stop_unbound_vold);
+		if (!task_work_add(current, work, true))
+			return;
+		kfree(work);
+	}
+	panic("TALIH_PASS2_DIAG: cannot park an unbound vold probe");
 }
 
 static int talih_pass2_vold_lookup_hit(struct uprobe_consumer *self, struct pt_regs *regs)
@@ -7942,10 +7984,15 @@ static int talih_pass2_vold_lookup_hit(struct uprobe_consumer *self, struct pt_r
 	if (current->mm != READ_ONCE(talih_pass2_second_mm) ||
 	    READ_ONCE(talih_pass2_followup_line) != TALIH_PASS2_VOLD_LOOKUP)
 		return 0;
+	if (task_pid_nr(current) != 1 || instruction_pointer(regs) != probe->pc ||
+	    !READ_ONCE(talih_pass2_action_active) ||
+	    atomic_xchg(&talih_pass2_vold_hit_claimed, 1)) {
+		talih_pass2_defer_unbound_vold();
+		return 0;
+	}
 	/* 查找后、调用前取证；Start 入口仅作保底。 */
 	talih_pass2_vold_precall = probe->offset == TALIH_PASS2_VOLD_PRECALL &&
-		instruction_pointer(regs) == probe->pc && task_pid_nr(current) == 1 &&
-		READ_ONCE(talih_pass2_action_active) && regs->regs[0] == regs->regs[22] &&
+		regs->regs[0] == regs->regs[22] &&
 		untagged_addr(regs->regs[8]) == untagged_addr(regs->regs[29]) - 0x40;
 	talih_pass2_vold_lookup_service = untagged_addr(regs->regs[0]);
 	if (task_work_add(current, &talih_pass2_vold_lookup_work, true))
