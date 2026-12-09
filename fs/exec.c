@@ -2628,7 +2628,7 @@ static unsigned int talih_pass2_rc_errors;
 static bool talih_pass2_action_active;
 static unsigned long talih_pass2_action;
 static unsigned long talih_pass2_command;
-static unsigned long talih_pass2_action_sp;
+static unsigned long talih_pass2_action_sp, talih_pass2_original_command;
 static unsigned long talih_pass2_result;
 static u32 talih_pass2_followup_tag;
 static bool talih_pass2_sdcard_eexist;
@@ -6380,6 +6380,18 @@ static bool talih_pass2_read_property_enabled(u8 *enabled)
 				    enabled, sizeof(*enabled));
 }
 
+static bool talih_pass2_property_triggers_functor(unsigned long addr)
+{
+	unsigned long bias = talih_pass2_init_bias;
+	unsigned long functor[2], invoke;
+
+	return talih_pass2_read_user(addr, functor, sizeof(functor)) &&
+		functor[0] == bias + TALIH_PASS2_CGROUP_VTABLE &&
+		functor[1] == bias + TALIH_PASS2_PROPERTY_TRIGGERS_FN &&
+		talih_pass2_read_user(functor[0] + 0x30, &invoke, sizeof(invoke)) &&
+		invoke == bias + TALIH_PASS2_CGROUP_THUNK;
+}
+
 static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd,
 					const unsigned long *command, unsigned long begin,
 					unsigned long end, bool subcontext, u32 line, u16 *id)
@@ -6389,44 +6401,83 @@ static int talih_pass2_prepare_post_late(unsigned long action, unsigned long cmd
 	};
 	static const struct talih_pass2_rc_command vold = { 684, { "start", "vold" } };
 	unsigned long bias = talih_pass2_init_bias;
-	unsigned long first, functor[2], invoke;
+	unsigned long vec[2], first, limit, original[5], original_begin, original_end;
+	const char *reason = "subcontext";
+	u32 original_line;
 	u8 enabled = 0xff;
+	int ret = -ECANCELED;
 
 	if (subcontext)
-		return -ECANCELED;
+		goto reject;
 	if (talih_pass2_post_late_next >= 2) {
 		if (talih_pass2_match_rc(&vold, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
 			pr_info("TALIH_PASS2_DIAG: early-fs L684 start vold remains blocked\n");
 		return -ECANCELED;
 	}
+	reason = "native queue head";
 	if (talih_pass2_queue_step != talih_pass2_next_action ||
 	    untagged_addr(talih_pass2_queue_first) != action ||
-	    untagged_addr(talih_pass2_queue_manager) != bias + TALIH_PASS2_ACTION_MANAGER ||
-	    !talih_pass2_read_user(action + 0x30, &first, sizeof(first)) ||
-	    untagged_addr(first) != cmd)
-		return -ECANCELED;
-	if (!talih_pass2_read_property_enabled(&enabled) || enabled)
-		return -EXDEV;
+	    untagged_addr(talih_pass2_queue_manager) != bias + TALIH_PASS2_ACTION_MANAGER)
+		goto reject;
+	reason = "original Command vector";
+	if (!talih_pass2_read_user(action + 0x30, vec, sizeof(vec)))
+		goto reject;
+	first = untagged_addr(vec[0]);
+	limit = untagged_addr(vec[1]);
+	if (!first || first > TASK_SIZE - 0x60 || limit > TASK_SIZE || limit < first + 0x60 ||
+	    first != untagged_addr(talih_pass2_original_command))
+		goto reject;
+	/* 0xe8670 从 vector 选出 x23，0xe87a4 传给执行器的是栈上副本。 */
+	reason = "stack Command copy";
+	if (cmd == first || cmd != untagged_addr(talih_pass2_action_sp))
+		goto reject;
+	reason = "original Command arguments";
+	if (!talih_pass2_read_user(first + 0x20, original, sizeof(original)) || !original[0] ||
+	    !talih_pass2_read_user(first + 0x50, &original_line, sizeof(original_line)) ||
+	    original_line != line)
+		goto reject;
+	original_begin = untagged_addr(original[3]);
+	original_end = untagged_addr(original[4]);
+	if (!original_begin || original_end > TASK_SIZE || original_end < original_begin)
+		goto reject;
+	if (!talih_pass2_read_property_enabled(&enabled) || enabled) {
+		reason = "property triggers flag";
+		ret = -EXDEV;
+		goto reject;
+	}
 	if (talih_pass2_post_late_next) {
-		if (!talih_pass2_match_rc(&bootprof, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
-			return -ECANCELED;
+		reason = "main early-fs L681 or its copy";
+		if (!talih_pass2_match_rc(&bootprof, action, first, original_begin, original_end,
+					 TALIH_PASS2_MAIN_RC) ||
+		    !talih_pass2_match_rc(&bootprof, action, cmd, begin, end, TALIH_PASS2_MAIN_RC))
+			goto reject;
 		*id = TALIH_PASS2_EARLY_FS_BOOTPROF;
 		return talih_pass2_prepare_early_fs_bootprof();
 	}
-	if (line || end - begin != 24 ||
-	    !talih_pass2_match_string(action + 0x58, "<Builtin Action>") ||
-	    !talih_pass2_match_string(begin, "queue_property_triggers") ||
-	    !talih_pass2_read_user(command[0], functor, sizeof(functor)) ||
-	    functor[0] != bias + TALIH_PASS2_CGROUP_VTABLE ||
-	    functor[1] != bias + TALIH_PASS2_PROPERTY_TRIGGERS_FN ||
-	    !talih_pass2_read_user(functor[0] + 0x30, &invoke, sizeof(invoke)) ||
-	    invoke != bias + TALIH_PASS2_CGROUP_THUNK)
-		return -ECANCELED;
+	reason = "builtin source, line or vector shape";
+	if (line || limit - first != 0x60 ||
+	    !talih_pass2_match_string(action + 0x58, "<Builtin Action>"))
+		goto reject;
+	reason = "builtin argv or its copy";
+	if (end - begin != 24 || original_end - original_begin != 24 ||
+	    !talih_pass2_match_string(original_begin, "queue_property_triggers") ||
+	    !talih_pass2_match_string(begin, "queue_property_triggers"))
+		goto reject;
+	reason = "original builtin closure";
+	if (!talih_pass2_property_triggers_functor(original[0]))
+		goto reject;
+	reason = "copied builtin closure";
+	if (!talih_pass2_property_triggers_functor(command[0]))
+		goto reject;
 	talih_pass2_property_queue_reply = 0;
 	*id = TALIH_PASS2_PROPERTY_TRIGGERS;
-	pr_info("TALIH_PASS2_DIAG: queue_property_triggers identity admitted enabled=%u\n",
+	pr_info("TALIH_PASS2_DIAG: queue_property_triggers identity admitted enabled=%u original=1 copy=1\n",
 		enabled);
 	return 0;
+reject:
+	pr_info("TALIH_PASS2_DIAG: post-late reject stage=%u gate=%s line=%u enabled=%u result=%d\n",
+		talih_pass2_post_late_next, reason, line, enabled, ret);
+	return ret;
 }
 
 static void talih_pass2_finish_post_late(unsigned int line, u32 tag)
@@ -7548,6 +7599,7 @@ static int talih_pass2_action_hit(struct uprobe_consumer *self,
 			panic("TALIH_PASS2_DIAG: unexpected init action caller");
 		talih_pass2_action = regs->regs[0];
 		talih_pass2_command = regs->regs[1];
+		talih_pass2_original_command = regs->regs[23];
 		talih_pass2_action_sp = user_stack_pointer(regs);
 		work = &talih_pass2_check_work;
 	} else if (probe->offset == TALIH_PASS2_ACTION_LOCAL_RET) {
