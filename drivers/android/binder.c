@@ -3573,7 +3573,7 @@ static void binder_transaction(struct binder_proc *proc,
 			       struct binder_transaction_data *tr, int reply,
 			       binder_size_t extra_buffers_size)
 {
-	int ret;
+	int ret, d0;
 	struct binder_transaction *t;
 	struct binder_work *tcomplete;
 	binder_size_t buffer_offset = 0;
@@ -3787,6 +3787,16 @@ static void binder_transaction(struct binder_proc *proc,
 			}
 		}
 		binder_inner_proc_unlock(proc);
+	}
+	/* 原生路由和请求侧 Binder LSM 通过后才检查诊断事务。 */
+	d0 = talih_pass2_d0_route(proc->tsk, target_proc->tsk,
+				  target_proc->context == context ? context->name : NULL,
+				  t_debug_id, in_reply_to ? in_reply_to->debug_id : 0, tr);
+	if (d0 < 0) {
+		return_error = BR_FAILED_REPLY;
+		return_error_param = d0;
+		return_error_line = __LINE__;
+		goto err_invalid_target_handle;
 	}
 	if (target_thread)
 		e->to_thread = target_thread->pid;
@@ -4011,6 +4021,12 @@ static void binder_transaction(struct binder_proc *proc,
 		}
 
 		hdr = &object.hdr;
+		if (d0 && hdr->type != BINDER_TYPE_BINDER && hdr->type != BINDER_TYPE_HANDLE) {
+			return_error = BR_FAILED_REPLY;
+			return_error_param = -EPERM;
+			return_error_line = __LINE__;
+			goto err_bad_object_type;
+		}
 		off_min = object_offset + object_size;
 		switch (hdr->type) {
 		case BINDER_TYPE_BINDER:
@@ -4233,6 +4249,8 @@ static void binder_transaction(struct binder_proc *proc,
 		if (!binder_proc_transaction(t, target_proc, NULL))
 			goto err_dead_proc_or_thread;
 	}
+	if (d0 && !reply)
+		talih_pass2_d0_request_queued(t_debug_id);
 	if (target_thread)
 		binder_thread_dec_tmpref(target_thread);
 	binder_proc_dec_tmpref(target_proc);
@@ -4339,10 +4357,31 @@ err_invalid_target_handle:
 	}
 }
 
+static bool binder_d0_command(enum talih_pass2_d0_role role, u32 cmd)
+{
+	switch (cmd) {
+	case BC_TRANSACTION:
+		return role == TALIH_D0_CLIENT;
+	case BC_REPLY:
+		return role == TALIH_D0_MANAGER;
+	case BC_INCREFS:
+	case BC_ACQUIRE:
+	case BC_RELEASE:
+	case BC_DECREFS:
+	case BC_INCREFS_DONE:
+	case BC_ACQUIRE_DONE:
+	case BC_FREE_BUFFER:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static int binder_thread_write(struct binder_proc *proc,
 				struct binder_thread *thread,
 				binder_uintptr_t binder_buffer, size_t size,
-				binder_size_t *consumed, bool looper_only)
+				binder_size_t *consumed, bool looper_only,
+				enum talih_pass2_d0_role d0)
 {
 	uint32_t cmd;
 	struct binder_context *context = proc->context;
@@ -4358,6 +4397,11 @@ static int binder_thread_write(struct binder_proc *proc,
 		/* 核对实际分派的命令，不再读取用户缓冲。 */
 		if (looper_only && cmd != BC_ENTER_LOOPER)
 			return -EPERM;
+		if (d0 && !binder_d0_command(d0, cmd)) {
+			pr_info_ratelimited("TALIH_PASS2_DIAG: D0 Binder role=%u command=%#x blocked\n",
+					    d0, cmd);
+			return -EPERM;
+		}
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
 		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
@@ -4886,7 +4930,8 @@ static int binder_wait_for_work(struct binder_thread *thread,
 static int binder_thread_read(struct binder_proc *proc,
 			      struct binder_thread *thread,
 			      binder_uintptr_t binder_buffer, size_t size,
-			      binder_size_t *consumed, int non_block)
+			      binder_size_t *consumed, int non_block,
+			      struct talih_pass2_d0_copy *copy)
 {
 	void __user *buffer = (void __user *)(uintptr_t)binder_buffer;
 	void __user *ptr = buffer + *consumed;
@@ -5210,6 +5255,10 @@ retry:
 			return -EFAULT;
 		}
 		ptr += trsize;
+		if (copy) {
+			copy->id = t->debug_id;
+			copy->cmd = cmd;
+		}
 
 		trace_binder_transaction_received(t);
 		binder_stat_br(proc, thread, cmd);
@@ -5553,6 +5602,8 @@ static int binder_ioctl_write_read(struct file *filp,
 	void __user *ubuf = (void __user *)arg;
 	struct binder_write_read bwr;
 	bool looper_only = talih_pass2_framework_looper(filp);
+	enum talih_pass2_d0_role d0 = talih_pass2_d0_binder_role(proc->tsk);
+	struct talih_pass2_d0_copy copy = { 0 };
 
 	if (size != sizeof(struct binder_write_read)) {
 		ret = -EINVAL;
@@ -5580,7 +5631,7 @@ static int binder_ioctl_write_read(struct file *filp,
 		ret = binder_thread_write(proc, thread,
 					  bwr.write_buffer,
 					  bwr.write_size,
-					  &bwr.write_consumed, looper_only);
+					  &bwr.write_consumed, looper_only, d0);
 		trace_binder_write_done(ret);
 		if (ret < 0) {
 			bwr.read_consumed = 0;
@@ -5593,7 +5644,8 @@ static int binder_ioctl_write_read(struct file *filp,
 		ret = binder_thread_read(proc, thread, bwr.read_buffer,
 					 bwr.read_size,
 					 &bwr.read_consumed,
-					 filp->f_flags & O_NONBLOCK);
+					 filp->f_flags & O_NONBLOCK,
+					 d0 ? &copy : NULL);
 		trace_binder_read_done(ret);
 		binder_inner_proc_lock(proc);
 		if (!binder_worklist_empty_ilocked(&proc->todo))
@@ -5622,6 +5674,8 @@ static int binder_ioctl_write_read(struct file *filp,
 		goto out;
 	}
 out:
+	if (d0)
+		talih_pass2_d0_copyback(d0, &copy, ret);
 	if (looper_only)
 		talih_pass2_note_framework_looper(filp, proc->context->name, ret);
 	return ret;

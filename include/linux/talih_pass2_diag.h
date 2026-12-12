@@ -4,6 +4,7 @@
 
 #include <linux/types.h>
 
+struct binder_transaction_data;
 struct dentry;
 struct dm_ioctl;
 struct file;
@@ -18,6 +19,19 @@ struct sockaddr;
 struct socket;
 struct task_struct;
 struct vfsmount;
+
+enum talih_pass2_d0_role {
+	TALIH_D0_NONE,
+	TALIH_D0_CLIENT,
+	TALIH_D0_MANAGER,
+};
+
+struct talih_pass2_d0_copy {
+	u32 id;
+	u32 cmd;
+	s32 transport_status;
+	bool status_unreadable;
+};
 
 #ifdef CONFIG_TALIH_PASS2_SECOND_STAGE_DIAG
 bool talih_pass2_apex_ra_inode(const struct inode *inode);
@@ -84,6 +98,13 @@ void talih_pass2_note_getcon_vm(const char *name, unsigned long len,
 			      unsigned long prot, unsigned long flags, long result);
 bool talih_pass2_framework_ioctl(const struct file *file, unsigned int cmd);
 bool talih_pass2_framework_looper(const struct file *file);
+enum talih_pass2_d0_role talih_pass2_d0_binder_role(const struct task_struct *owner);
+int talih_pass2_d0_route(const struct task_struct *from, const struct task_struct *to,
+			const char *context, u32 id, u32 reply_to,
+			const struct binder_transaction_data *tr);
+void talih_pass2_d0_request_queued(u32 id);
+void talih_pass2_d0_copyback(enum talih_pass2_d0_role role,
+			     const struct talih_pass2_d0_copy *copy, int result);
 void talih_pass2_note_framework_looper(const struct file *file, const char *name, int result);
 void talih_pass2_note_framework_mmap(const struct file *file, int result);
 void talih_pass2_note_framework_ioctl(const struct file *file, unsigned int cmd,
@@ -264,6 +285,30 @@ static inline bool talih_pass2_framework_ioctl(const struct file *file, unsigned
 static inline bool talih_pass2_framework_looper(const struct file *file)
 {
 	return false;
+}
+
+static inline enum talih_pass2_d0_role
+talih_pass2_d0_binder_role(const struct task_struct *owner)
+{
+	return TALIH_D0_NONE;
+}
+
+static inline int talih_pass2_d0_route(const struct task_struct *from,
+				      const struct task_struct *to,
+				      const char *context, u32 id, u32 reply_to,
+				      const struct binder_transaction_data *tr)
+{
+	return 0;
+}
+
+static inline void talih_pass2_d0_request_queued(u32 id)
+{
+}
+
+static inline void talih_pass2_d0_copyback(enum talih_pass2_d0_role role,
+					   const struct talih_pass2_d0_copy *copy,
+					   int result)
+{
 }
 
 static inline void talih_pass2_note_framework_looper(const struct file *file,
